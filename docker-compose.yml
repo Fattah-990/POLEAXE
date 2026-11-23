@@ -1,0 +1,156 @@
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - POLEAXE_DOMAIN=${POLEAXE_DOMAIN:-:80}
+    volumes:
+      - ./infrastructure/cloud/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+      - api
+    networks:
+      - control_plane
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: /api/v1
+    restart: unless-stopped
+    environment:
+      - INTERNAL_API_URL=http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - control_plane
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-poleaxe}:${POSTGRES_PASSWORD:-change_me_strong_db_pass}@postgres:5432/${POSTGRES_DB:-poleaxe}
+      - REDIS_URL=redis://redis:6379/0
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
+      - S3_ENDPOINT_URL=${S3_ENDPOINT_URL:-http://minio:9000}
+      - S3_BUCKET=${S3_BUCKET:-poleaxe-evidence}
+      - S3_ACCESS_KEY=${MINIO_ROOT_USER:-poleaxe_s3}
+      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD:-change_me_strong_s3_pass}
+      - REPOSITORIES_DIR=/data/repositories
+    volumes:
+      - poleaxe_storage:/data/storage
+      - poleaxe_repos:/data/repositories
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - control_plane
+
+  worker:
+    build:
+      context: .
+      dockerfile: workers/execution/Dockerfile
+    restart: unless-stopped
+    # Security Hardening (v1.0.2): Do NOT pass full .env to worker (prevents JWT secret & admin password leakage)
+    environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-poleaxe}:${POSTGRES_PASSWORD:-change_me_strong_db_pass}@postgres:5432/${POSTGRES_DB:-poleaxe}
+      - REDIS_URL=redis://redis:6379/0
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
+      - S3_ENDPOINT_URL=${S3_ENDPOINT_URL:-http://minio:9000}
+      - S3_BUCKET=${S3_BUCKET:-poleaxe-evidence}
+      - S3_ACCESS_KEY=${MINIO_ROOT_USER:-poleaxe_s3}
+      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD:-change_me_strong_s3_pass}
+      - REPOSITORIES_DIR=/data/repositories
+      - SCOPE_RESOLVE_DNS=${SCOPE_RESOLVE_DNS:-true}
+      - ALLOW_PRIVATE_LAB=${ALLOW_PRIVATE_LAB:-false}
+      - ALLOWED_LAB_CIDRS=${ALLOWED_LAB_CIDRS:-}
+    volumes:
+      - poleaxe_storage:/data/storage
+      - poleaxe_repos:/data/repositories:ro
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: 2.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - control_plane
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-poleaxe}
+      - POSTGRES_USER=${POSTGRES_USER:-poleaxe}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change_me_strong_db_pass}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-poleaxe}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - control_plane
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - control_plane
+
+  minio:
+    image: quay.io/minio/minio:latest
+    profiles: ["s3"]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-poleaxe_s3}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-change_me_strong_s3_pass}
+    volumes:
+      - minio_data:/data
+    networks:
+      - control_plane
+
+volumes:
+  postgres_data:
+  minio_data:
+  poleaxe_storage:
+  poleaxe_repos:
+  caddy_data:
+  caddy_config:
+
+networks:
+  control_plane:
+    driver: bridge

@@ -1,0 +1,1439 @@
+from __future__ import annotations
+import asyncio
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import unicodedata
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+from urllib.parse import quote
+
+from fastapi import APIRouter, Cookie, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from sqlalchemy import desc
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.database import SessionLocal, get_db
+from app.core.rate_limit import auth_rate_limiter
+from app.core.security import (
+    DUMMY_PASSWORD_HASH,
+    build_totp_uri,
+    create_access_token,
+    decode_access_token,
+    generate_totp_secret,
+    get_current_user,
+    hash_password,
+    token_revocation_store,
+    verify_password,
+    verify_totp_code,
+)
+from app.models.models import (
+    Asset,
+    AuditEvent,
+    Evidence,
+    Finding,
+    Job,
+    JobApproval,
+    JobEvent,
+    Project,
+    Report,
+    ScopeEntry,
+    User,
+    Workspace,
+)
+from app.schemas.schemas import (
+    FindingCreate,
+    FindingUpdate,
+    JobApprovalCreate,
+    JobCreateRequest,
+    JobPreviewRequest,
+    LoginRequest,
+    MfaDisableRequest,
+    MfaVerifyRequest,
+    ProjectCreate,
+    ProjectUpdate,
+    RegisterRequest,
+    ReportCreateRequest,
+    ScopeBulkImport,
+    ScopeEntryCreate,
+    ScopeValidateRequest,
+    ValidationReplayRequest,
+)
+from app.services.audit import record_audit, verify_audit_chain
+from app.services.reports import build_report_bytes
+from app.services.repositories import (
+    ensure_default_resources,
+    read_repository_file_preview,
+    search_repository_files,
+    sync_repository,
+)
+from app.services.storage import storage_service
+from app.services.validation_lab import execute_controlled_replay
+from app.workers.tasks import BrokerUnavailableError, build_scope_engine_for_project, dispatch_job
+from packages.scope_engine.engine import ScopeBlockedError, validate_scope_rule_syntax
+from packages.tool_adapters.base import redact_sensitive
+from packages.tool_adapters.registry import get_tool_registry
+
+router = APIRouter()
+EXECUTABLE_PROJECT_STATUSES = {"Draft", "Ready", "Active"}
+
+
+def _get_user_workspace(db: Session, user: User) -> Workspace:
+    ws = db.query(Workspace).filter(Workspace.owner_id == user.id).first()
+    if not ws:
+        ws = Workspace(owner_id=user.id, name=f"{user.full_name}'s Workspace")
+        db.add(ws)
+        db.commit()
+        db.refresh(ws)
+    return ws
+
+
+def _require_project(db: Session, user: User, project_id: str) -> Project:
+    """Strict ownership check on every project query to prevent IDOR."""
+    ws = _get_user_workspace(db, user)
+    proj = db.query(Project).filter(Project.id == project_id, Project.workspace_id == ws.id).first()
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return proj
+
+
+def _require_finding_in_project(db: Session, project_id: str, finding_id: str) -> Finding:
+    """Verify finding belongs to the active project (F-10 / P1-REL)."""
+    finding = db.query(Finding).filter(Finding.id == finding_id, Finding.project_id == project_id).first()
+    if not finding:
+        raise HTTPException(status_code=400, detail="Specified finding_id does not belong to this project.")
+    return finding
+
+
+def _build_content_disposition(filename: str) -> str:
+    """Build RFC 5987 Content-Disposition header safe for Unicode / non-Latin-1 titles (F-11)."""
+    clean_name = re.sub(r'[\r\n"\\/]+', "_", filename or "download.bin").strip() or "download.bin"
+    ascii_norm = unicodedata.normalize("NFKD", clean_name).encode("ascii", "ignore").decode("ascii")
+    ascii_safe = re.sub(r"[^A-Za-z0-9._-]", "_", ascii_norm).strip("._") or "download.bin"
+    if "." not in ascii_safe and "." in clean_name:
+        ext = re.sub(r"[^A-Za-z0-9]", "", clean_name.rsplit(".", 1)[-1])
+        if ext:
+            ascii_safe = f"{ascii_safe}.{ext}"
+    encoded = quote(clean_name, safe="")
+    return f'attachment; filename="{ascii_safe}"; filename*=UTF-8\'\'{encoded}'
+
+
+def _targets_digest(targets: List[str]) -> str:
+    norm = sorted(t.strip() for t in targets if t and t.strip())
+    return hashlib.sha256("\n".join(norm).encode("utf-8")).hexdigest()
+
+
+def _is_trusted_proxy_ip(host: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    for cidr in settings.parsed_trusted_proxy_cidrs():
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+            if ip_obj.version == net.version and ip_obj in net:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+# ========================== AUTH & TOTP MFA ==========================
+def _client_ip(request: Request) -> str:
+    """
+    Extract client IP safely (F-07):
+    - Only trust X-Forwarded-For when direct peer IP is inside TRUSTED_PROXY_CIDRS (e.g. Caddy).
+    - Select the right-most untrusted IP so spoofed client-prepended XFF headers cannot bypass rate limiting.
+    """
+    peer = request.client.host if request.client else "unknown"
+    if not _is_trusted_proxy_ip(peer):
+        return peer
+
+    fwd = request.headers.get("x-forwarded-for")
+    if not fwd:
+        return peer
+
+    hops = [h.strip() for h in fwd.split(",") if h.strip()]
+    for hop in reversed(hops):
+        try:
+            ipaddress.ip_address(hop)
+        except ValueError:
+            continue
+        if not _is_trusted_proxy_ip(hop):
+            return hop
+    return hops[-1] if hops else peer
+
+
+def _registration_open(db: Session) -> bool:
+    if settings.ALLOW_PUBLIC_REGISTRATION:
+        return True
+    return db.query(User).count() == 0
+
+
+@router.get("/auth/config")
+def auth_config(db: Session = Depends(get_db)):
+    return {
+        "registration_enabled": _registration_open(db),
+        "cookie_secure": settings.COOKIE_SECURE,
+        "version": settings.APP_VERSION,
+    }
+
+
+@router.post("/auth/register")
+def register(req: RegisterRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    client_ip = _client_ip(request)
+    allowed, retry_after = auth_rate_limiter.check(
+        key=f"register:{client_ip}",
+        max_attempts=3,
+        window_seconds=300,
+    )
+    if not allowed:
+        record_audit(db, actor=req.email.strip().lower(), action="auth.register_rate_limited", result="blocked", meta={"ip": client_ip})
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many registration attempts. Try again in {retry_after}s.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    if not _registration_open(db):
+        record_audit(db, actor=req.email.strip().lower(), action="auth.register_disabled", result="blocked", meta={"ip": client_ip})
+        raise HTTPException(
+            status_code=403,
+            detail="Public operator registration is disabled. Set ALLOW_PUBLIC_REGISTRATION=true to enable.",
+        )
+
+    email = req.email.strip().lower()
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(status_code=409, detail="Email already registered.")
+    user = User(email=email, full_name=req.full_name.strip(), password_hash=hash_password(req.password))
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    _get_user_workspace(db, user)
+
+    token = create_access_token(user.id, user.email)
+    response.set_cookie(
+        "poleaxe_session",
+        token,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite=settings.COOKIE_SAMESITE,
+        path="/",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
+    record_audit(db, actor=user.email, action="auth.register", owner_id=user.id, target_ref=user.id)
+    return {"user": {"id": user.id, "email": user.email, "full_name": user.full_name, "mfa_enabled": user.mfa_enabled}}
+
+
+@router.post("/auth/login")
+def login(req: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    email = req.email.strip().lower()
+    client_ip = _client_ip(request)
+    ip_key = f"login:ip:{client_ip}"
+    acct_key = f"login:acct:{email}"
+
+    for rkey, limit_mult in ((ip_key, 1), (acct_key, 2)):
+        allowed, retry_after = auth_rate_limiter.check(
+            key=rkey,
+            max_attempts=settings.AUTH_RATE_LIMIT_MAX_ATTEMPTS * limit_mult,
+            window_seconds=settings.AUTH_RATE_LIMIT_WINDOW_SECONDS,
+        )
+        if not allowed:
+            record_audit(db, actor=email, action="auth.login_rate_limited", result="blocked", meta={"ip": client_ip})
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many login attempts. Try again in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    user = db.query(User).filter(User.email == email, User.is_active == True).first()
+    stored_hash = user.password_hash if user else DUMMY_PASSWORD_HASH
+    password_ok = verify_password(req.password, stored_hash)
+    if not user or not password_ok:
+        record_audit(db, actor=email, action="auth.login", result="failed", meta={"ip": client_ip})
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    if user.mfa_enabled and user.totp_secret:
+        if not req.totp_code:
+            raise HTTPException(status_code=401, detail="MFA_REQUIRED")
+        if not verify_totp_code(user.totp_secret, req.totp_code):
+            record_audit(db, actor=email, action="auth.mfa_failed", owner_id=user.id, result="failed", meta={"ip": client_ip})
+            raise HTTPException(status_code=401, detail="Invalid MFA verification code.")
+
+    auth_rate_limiter.reset(ip_key)
+    auth_rate_limiter.reset(acct_key)
+    token = create_access_token(user.id, user.email)
+    response.set_cookie(
+        "poleaxe_session",
+        token,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite=settings.COOKIE_SAMESITE,
+        path="/",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
+    record_audit(db, actor=user.email, action="auth.login", owner_id=user.id, target_ref=user.id)
+    return {"user": {"id": user.id, "email": user.email, "full_name": user.full_name, "mfa_enabled": user.mfa_enabled}}
+
+
+@router.post("/auth/logout")
+def logout(
+    response: Response,
+    poleaxe_session: Optional[str] = Cookie(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if poleaxe_session:
+        try:
+            payload = decode_access_token(poleaxe_session)
+            token_revocation_store.revoke(payload.get("jti", ""), int(payload.get("exp", 0)))
+        except HTTPException:
+            pass
+    response.delete_cookie("poleaxe_session", path="/")
+    record_audit(db, actor=user.email, action="auth.logout", owner_id=user.id)
+    return {"status": "logged_out"}
+
+
+@router.get("/auth/me")
+def me(user: User = Depends(get_current_user)):
+    return {"id": user.id, "email": user.email, "full_name": user.full_name, "mfa_enabled": user.mfa_enabled}
+
+
+@router.post("/auth/mfa/setup")
+def mfa_setup(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.mfa_enabled:
+        raise HTTPException(status_code=400, detail="MFA is already enabled. Disable it first to rotate secret.")
+    secret = generate_totp_secret()
+    user.totp_secret = secret
+    db.commit()
+    uri = build_totp_uri(secret, user.email)
+    record_audit(db, actor=user.email, action="auth.mfa_setup_initiated", owner_id=user.id, target_ref=user.id)
+    return {"secret": secret, "otpauth_uri": uri}
+
+
+@router.post("/auth/mfa/enable")
+def mfa_enable(req: MfaVerifyRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not user.totp_secret:
+        raise HTTPException(status_code=400, detail="Run MFA setup first.")
+    if not verify_totp_code(user.totp_secret, req.code):
+        raise HTTPException(status_code=400, detail="Invalid 6-digit TOTP verification code.")
+    user.mfa_enabled = True
+    db.commit()
+    record_audit(db, actor=user.email, action="auth.mfa_enabled", owner_id=user.id, target_ref=user.id)
+    return {"mfa_enabled": True}
+
+
+@router.post("/auth/mfa/disable")
+def mfa_disable(req: MfaDisableRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not user.mfa_enabled:
+        raise HTTPException(status_code=400, detail="MFA is not currently enabled.")
+    if not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid password.")
+    if not user.totp_secret or not verify_totp_code(user.totp_secret, req.code):
+        raise HTTPException(status_code=401, detail="Invalid 6-digit TOTP verification code.")
+    user.mfa_enabled = False
+    user.totp_secret = None
+    db.commit()
+    record_audit(db, actor=user.email, action="auth.mfa_disabled", owner_id=user.id, target_ref=user.id)
+    return {"mfa_enabled": False}
+
+
+# ========================== DASHBOARD ==========================
+@router.get("/dashboard/overview")
+def dashboard_overview(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws = _get_user_workspace(db, user)
+    projects = db.query(Project).filter(Project.workspace_id == ws.id, Project.is_archived == False).all()
+    project_ids = [p.id for p in projects]
+
+    proj_by_status = {"Draft": 0, "Ready": 0, "Active": 0, "Paused": 0, "Review": 0, "Completed": 0}
+    for p in projects:
+        proj_by_status[p.status] = proj_by_status.get(p.status, 0) + 1
+
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id.in_(project_ids)).all() if project_ids else []
+    assets = db.query(Asset).filter(Asset.project_id.in_(project_ids)).all() if project_ids else []
+    jobs = db.query(Job).filter(Job.project_id.in_(project_ids)).order_by(desc(Job.created_at)).limit(50).all() if project_ids else []
+    findings = db.query(Finding).filter(Finding.project_id.in_(project_ids)).all() if project_ids else []
+    recent_audit = db.query(AuditEvent).filter(
+        (AuditEvent.owner_id == user.id) | (AuditEvent.project_id.in_(project_ids) if project_ids else False)
+    ).order_by(desc(AuditEvent.timestamp)).limit(15).all()
+
+    job_counts = {"Queued": 0, "Running": 0, "Completed": 0, "Failed": 0, "Cancelled": 0, "Blocked": 0}
+    for j in jobs:
+        job_counts[j.status] = job_counts.get(j.status, 0) + 1
+
+    sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+    status_counts = {"New": 0, "Needs Review": 0, "Confirmed": 0, "False Positive": 0, "Fixed": 0}
+    for f in findings:
+        sev_counts[f.severity.lower()] = sev_counts.get(f.severity.lower(), 0) + 1
+        status_counts[f.status] = status_counts.get(f.status, 0) + 1
+
+    registry = get_tool_registry().list_all()
+    available_tools = sum(1 for t in registry if t["binary_available"])
+
+    return {
+        "projects_total": len(projects),
+        "projects_by_status": proj_by_status,
+        "scope_health": {
+            "inclusions": sum(1 for s in scopes if s.is_inclusion),
+            "exclusions": sum(1 for s in scopes if not s.is_inclusion),
+            "assets_in_scope": sum(1 for a in assets if a.scope_status == "in_scope"),
+            "assets_total": len(assets),
+        },
+        "jobs_summary": job_counts,
+        "active_jobs": [
+            {
+                "id": j.id,
+                "project_id": j.project_id,
+                "tool_key": j.tool_key,
+                "status": j.status,
+                "progress": j.progress,
+                "created_at": j.created_at.isoformat(),
+            }
+            for j in jobs[:8]
+        ],
+        "findings_severity": sev_counts,
+        "findings_status": status_counts,
+        "worker_health": {
+            "status": "online",
+            "mode": settings.EXECUTION_MODE,
+            "tools_registered": len(registry),
+            "tools_installed_locally": available_tools,
+            "heartbeat_utc": datetime.now(timezone.utc).isoformat(),
+        },
+        "recent_activity": [
+            {
+                "id": a.id,
+                "actor": a.actor,
+                "action": a.action,
+                "target_ref": a.target_ref,
+                "result": a.result,
+                "timestamp": a.timestamp.isoformat(),
+            }
+            for a in recent_audit
+        ],
+    }
+
+
+# ========================== PROJECTS ==========================
+@router.post("/projects")
+def create_project(req: ProjectCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws = _get_user_workspace(db, user)
+    proj = Project(
+        workspace_id=ws.id,
+        name=req.name.strip(),
+        description=req.description,
+        assessment_type=req.assessment_type,
+        target_organization=req.target_organization,
+        authorization_ref=req.authorization_ref,
+        authorization_confirmed=req.authorization_confirmed,
+        rules_of_engagement=req.rules_of_engagement,
+        start_date=req.start_date,
+        valid_until=req.valid_until,
+        status="Ready" if req.authorization_confirmed else "Draft",
+    )
+    db.add(proj)
+    db.commit()
+    db.refresh(proj)
+    record_audit(db, actor=user.email, action="project.create", owner_id=user.id, project_id=proj.id, target_ref=proj.name)
+    return _serialize_project(proj)
+
+
+@router.get("/projects")
+def list_projects(include_archived: bool = False, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws = _get_user_workspace(db, user)
+    q = db.query(Project).filter(Project.workspace_id == ws.id)
+    if not include_archived:
+        q = q.filter(Project.is_archived == False)
+    projects = q.order_by(desc(Project.updated_at)).all()
+    return [_serialize_project(p) for p in projects]
+
+
+@router.get("/projects/{project_id}")
+def get_project(project_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    data = _serialize_project(proj)
+    data["counts"] = {
+        "scopes": db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).count(),
+        "assets": db.query(Asset).filter(Asset.project_id == proj.id).count(),
+        "jobs": db.query(Job).filter(Job.project_id == proj.id).count(),
+        "findings": db.query(Finding).filter(Finding.project_id == proj.id).count(),
+        "evidence": db.query(Evidence).filter(Evidence.project_id == proj.id).count(),
+        "reports": db.query(Report).filter(Report.project_id == proj.id).count(),
+    }
+    return data
+
+
+@router.patch("/projects/{project_id}")
+def update_project(project_id: str, req: ProjectUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    for field, val in req.model_dump(exclude_unset=True).items():
+        if field == "status" and val is not None:
+            val = val.value if hasattr(val, "value") else str(val)
+        setattr(proj, field, val)
+    db.commit()
+    db.refresh(proj)
+    record_audit(db, actor=user.email, action="project.update", owner_id=user.id, project_id=proj.id, target_ref=proj.name)
+    return _serialize_project(proj)
+
+
+@router.delete("/projects/{project_id}")
+def delete_project(project_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    name = proj.name
+    db.delete(proj)
+    db.commit()
+    record_audit(db, actor=user.email, action="project.delete", owner_id=user.id, project_id=project_id, target_ref=name)
+    return {"deleted": True, "project_id": project_id}
+
+
+def _serialize_project(p: Project) -> dict:
+    return {
+        "id": p.id,
+        "name": p.name,
+        "description": p.description,
+        "assessment_type": p.assessment_type,
+        "target_organization": p.target_organization,
+        "status": p.status,
+        "authorization_ref": p.authorization_ref,
+        "authorization_confirmed": p.authorization_confirmed,
+        "rules_of_engagement": p.rules_of_engagement,
+        "start_date": p.start_date.isoformat() if p.start_date else None,
+        "valid_until": p.valid_until.isoformat() if p.valid_until else None,
+        "is_archived": p.is_archived,
+        "created_at": p.created_at.isoformat(),
+        "updated_at": p.updated_at.isoformat(),
+    }
+
+
+# ========================== SCOPE ENGINE (F-02 Strict Validation) ==========================
+@router.post("/projects/{project_id}/scope")
+def add_scope_entry(project_id: str, req: ScopeEntryCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    try:
+        norm_type, norm_val = validate_scope_rule_syntax(
+            req.entry_type, req.value, ports=req.ports, protocols=req.protocols
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    entry = ScopeEntry(
+        project_id=proj.id,
+        entry_type=norm_type,
+        value=norm_val,
+        is_inclusion=req.is_inclusion,
+        ports=req.ports,
+        protocols=req.protocols,
+        notes=req.notes,
+        expires_at=req.expires_at,
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    record_audit(db, actor=user.email, action="scope.add", owner_id=user.id, project_id=proj.id, target_ref=f"{'INC' if entry.is_inclusion else 'EXC'}:{entry.value}")
+    return _serialize_scope(entry)
+
+
+@router.post("/projects/{project_id}/scope/bulk")
+def bulk_import_scope(project_id: str, req: ScopeBulkImport, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    validated_items = []
+    for idx, item in enumerate(req.entries):
+        try:
+            norm_type, norm_val = validate_scope_rule_syntax(
+                item.entry_type, item.value, ports=item.ports, protocols=item.protocols
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid scope entry at index {idx}: {exc}")
+        validated_items.append((norm_type, norm_val, item))
+
+    created = []
+    for norm_type, norm_val, item in validated_items:
+        entry = ScopeEntry(
+            project_id=proj.id,
+            entry_type=norm_type,
+            value=norm_val,
+            is_inclusion=item.is_inclusion,
+            ports=item.ports,
+            protocols=item.protocols,
+            notes=item.notes,
+            expires_at=item.expires_at,
+        )
+        db.add(entry)
+        created.append(entry)
+    db.commit()
+    record_audit(db, actor=user.email, action="scope.bulk_import", owner_id=user.id, project_id=proj.id, meta={"count": len(created)})
+    return [_serialize_scope(e) for e in created]
+
+
+@router.get("/projects/{project_id}/scope")
+def list_scope(project_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    entries = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).order_by(ScopeEntry.is_inclusion, ScopeEntry.created_at).all()
+    return [_serialize_scope(e) for e in entries]
+
+
+@router.delete("/projects/{project_id}/scope/{scope_id}")
+def delete_scope(project_id: str, scope_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    entry = db.query(ScopeEntry).filter(ScopeEntry.id == scope_id, ScopeEntry.project_id == proj.id).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Scope entry not found.")
+    val = entry.value
+    db.delete(entry)
+    db.commit()
+    record_audit(db, actor=user.email, action="scope.delete", owner_id=user.id, project_id=proj.id, target_ref=val)
+    return {"deleted": True}
+
+
+@router.post("/projects/{project_id}/scope/validate")
+def validate_scope(project_id: str, req: ScopeValidateRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    engine = build_scope_engine_for_project(proj, scopes, resolve_dns=req.resolve_dns)
+    results = []
+    for t in req.targets:
+        r = engine.validate(t)
+        results.append({
+            "target": r.target,
+            "allowed": r.allowed,
+            "normalized_host": r.normalized_host,
+            "resolved_ips": r.resolved_ips,
+            "matched_rule": r.matched_rule,
+            "reason": r.reason,
+        })
+    return {"project_id": proj.id, "results": results}
+
+
+def _serialize_scope(s: ScopeEntry) -> dict:
+    return {
+        "id": s.id,
+        "project_id": s.project_id,
+        "entry_type": s.entry_type,
+        "value": s.value,
+        "is_inclusion": s.is_inclusion,
+        "ports": s.ports,
+        "protocols": s.protocols,
+        "notes": s.notes,
+        "expires_at": s.expires_at.isoformat() if s.expires_at else None,
+        "created_at": s.created_at.isoformat(),
+    }
+
+
+# ========================== ASSETS ==========================
+@router.get("/projects/{project_id}/assets")
+def list_assets(project_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    assets = db.query(Asset).filter(Asset.project_id == proj.id).order_by(desc(Asset.last_seen)).all()
+    return [
+        {
+            "id": a.id,
+            "asset_type": a.asset_type,
+            "canonical_value": a.canonical_value,
+            "scope_status": a.scope_status,
+            "confidence": a.confidence,
+            "metadata": a.meta,
+            "first_seen": a.first_seen.isoformat(),
+            "last_seen": a.last_seen.isoformat(),
+        }
+        for a in assets
+    ]
+
+
+# ========================== SERVER-SIDE APPROVALS (F-09) ==========================
+def _needs_server_approval(adapter, config: dict) -> bool:
+    if adapter.requires_explicit_approval:
+        return True
+    if adapter.tool_key == "amass" and config.get("passive") is False:
+        return True
+    return False
+
+
+def _verify_server_approval(
+    db: Session,
+    user: User,
+    proj: Project,
+    tool_key: str,
+    targets: List[str],
+    approval_id: Optional[str],
+) -> JobApproval:
+    if not approval_id:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Tool '{tool_key}' requires a server-side approval record (approval_id). "
+                "Self-attested explicit_approval booleans are not accepted."
+            ),
+        )
+    rec = (
+        db.query(JobApproval)
+        .filter(
+            JobApproval.id == approval_id,
+            JobApproval.project_id == proj.id,
+            JobApproval.user_id == user.id,
+            JobApproval.tool_key == tool_key,
+        )
+        .first()
+    )
+    if not rec:
+        raise HTTPException(status_code=403, detail="Invalid or unauthorized approval_id for this project/tool.")
+    if rec.consumed_job_id is not None:
+        raise HTTPException(status_code=403, detail="Approval record has already been consumed by another job.")
+    exp = rec.expires_at
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    if exp < datetime.now(timezone.utc):
+        raise HTTPException(status_code=403, detail="Approval record has expired. Request a new approval.")
+    if rec.targets_hash != _targets_digest(targets):
+        raise HTTPException(status_code=403, detail="Targets do not match the approved target set.")
+    return rec
+
+
+@router.post("/projects/{project_id}/approvals")
+def create_job_approval(
+    project_id: str,
+    req: JobApprovalCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, project_id)
+    if proj.is_archived or proj.status not in EXECUTABLE_PROJECT_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Cannot approve jobs on project with status '{proj.status}'.")
+    if not proj.authorization_confirmed:
+        raise HTTPException(status_code=400, detail="Project authorization must be confirmed first.")
+
+    try:
+        get_tool_registry().get(req.tool_key)
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    engine = build_scope_engine_for_project(proj, scopes, resolve_dns=False)
+    for t in req.targets:
+        try:
+            engine.assert_allowed(t)
+        except ScopeBlockedError as exc:
+            raise HTTPException(status_code=403, detail=f"Scope Engine Blocked: {exc}")
+
+    now = datetime.now(timezone.utc)
+    approval = JobApproval(
+        project_id=proj.id,
+        user_id=user.id,
+        tool_key=req.tool_key,
+        targets_hash=_targets_digest(req.targets),
+        justification=req.justification.strip(),
+        approved_at=now,
+        expires_at=now + timedelta(minutes=15),
+    )
+    db.add(approval)
+    db.commit()
+    db.refresh(approval)
+    record_audit(
+        db,
+        actor=user.email,
+        action="approval.grant",
+        owner_id=user.id,
+        project_id=proj.id,
+        target_ref=approval.id,
+        meta={"tool_key": req.tool_key, "targets": req.targets, "justification": approval.justification},
+    )
+    return {
+        "approval_id": approval.id,
+        "tool_key": approval.tool_key,
+        "expires_at": approval.expires_at.isoformat(),
+    }
+
+
+# ========================== TOOLS & JOBS ==========================
+@router.get("/tools")
+def list_tools(user: User = Depends(get_current_user)):
+    return get_tool_registry().list_all()
+
+
+@router.post("/projects/{project_id}/jobs/preview")
+def preview_job(project_id: str, req: JobPreviewRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    engine = build_scope_engine_for_project(proj, scopes, resolve_dns=False)
+
+    try:
+        adapter = get_tool_registry().get(req.tool_key)
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    cfg = dict(req.config)
+    cfg["preset"] = req.preset
+    server_approved = False
+    if _needs_server_approval(adapter, cfg):
+        _verify_server_approval(db, user, proj, req.tool_key, req.targets, req.approval_id)
+        server_approved = True
+
+    try:
+        validated = adapter.validate_config(cfg, req.targets, engine, explicit_approval=server_approved)
+        argv = adapter.build_argv(validated, req.targets, f"/tmp/poleaxe_preview/{proj.id}")
+        preview_cmd = adapter.format_command_preview(argv)
+    except (ScopeBlockedError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return {
+        "valid": True,
+        "tool_key": req.tool_key,
+        "validated_config": validated,
+        "command_preview": preview_cmd,
+        "argv_count": len(argv),
+        "binary_available": adapter.check_binary() is not None,
+    }
+
+
+@router.post("/projects/{project_id}/jobs")
+def create_job(project_id: str, req: JobCreateRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    if proj.is_archived or proj.status not in EXECUTABLE_PROJECT_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Jobs cannot be queued while project status is '{proj.status}' or archived (F-08).",
+        )
+    if not proj.authorization_confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail="Project authorization must be confirmed before executing active or passive jobs.",
+        )
+
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    if not any(s.is_inclusion for s in scopes):
+        raise HTTPException(status_code=400, detail="Project has no active inclusion scope entries (fail-closed).")
+
+    try:
+        adapter = get_tool_registry().get(req.tool_key)
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    cfg = dict(req.config)
+    cfg["preset"] = req.preset
+    approval_rec: Optional[JobApproval] = None
+    server_approved = False
+    if _needs_server_approval(adapter, cfg):
+        approval_rec = _verify_server_approval(db, user, proj, req.tool_key, req.targets, req.approval_id)
+        server_approved = True
+
+    engine = build_scope_engine_for_project(proj, scopes, resolve_dns=False)
+    try:
+        validated = adapter.validate_config(cfg, req.targets, engine, explicit_approval=server_approved)
+        argv = adapter.build_argv(validated, req.targets, f"/tmp/poleaxe_preview/{proj.id}")
+        preview_cmd = adapter.format_command_preview(argv)
+    except ScopeBlockedError as exc:
+        record_audit(db, actor=user.email, action="job.scope_denied", owner_id=user.id, project_id=proj.id, result="blocked", meta={"reason": str(exc)})
+        raise HTTPException(status_code=403, detail=f"Scope Engine Blocked: {exc}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    job = Job(
+        project_id=proj.id,
+        tool_key=req.tool_key,
+        tool_version=adapter.adapter_version,
+        preset=req.preset,
+        status="Queued",
+        targets_json=req.targets,
+        config_json=validated,
+        command_preview=preview_cmd,
+        explicit_approval=server_approved,
+    )
+    db.add(job)
+    if proj.status in ("Draft", "Ready"):
+        proj.status = "Active"
+    db.commit()
+    db.refresh(job)
+
+    if approval_rec is not None:
+        approval_rec.consumed_job_id = job.id
+        db.commit()
+
+    try:
+        task_id = dispatch_job(job.id)
+    except BrokerUnavailableError as exc:
+        job.status = "Failed"
+        job.error_message = str(exc)
+        job.ended_at = datetime.now(timezone.utc)
+        db.commit()
+        record_audit(db, actor=user.email, action="job.dispatch_failed", owner_id=user.id, project_id=proj.id, target_ref=job.id, result="failed", meta={"error": str(exc)})
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    job.celery_task_id = task_id
+    db.commit()
+
+    record_audit(db, actor=user.email, action="job.create", owner_id=user.id, project_id=proj.id, target_ref=job.id, meta={"tool": req.tool_key, "targets": req.targets})
+    return _serialize_job(job)
+
+
+@router.get("/jobs")
+def list_all_jobs(project_id: Optional[str] = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws = _get_user_workspace(db, user)
+    proj_ids = [p.id for p in db.query(Project).filter(Project.workspace_id == ws.id).all()]
+    q = db.query(Job).filter(Job.project_id.in_(proj_ids)) if proj_ids else db.query(Job).filter(False)
+    if project_id:
+        q = q.filter(Job.project_id == project_id)
+    jobs = q.order_by(desc(Job.created_at)).limit(100).all()
+    return [_serialize_job(j) for j in jobs]
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    _require_project(db, user, job.project_id)
+    return _serialize_job(job)
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    _require_project(db, user, job.project_id)
+    if job.status in ("Queued", "Running", "Pending Approval"):
+        job.status = "Cancelled"
+        job.ended_at = datetime.now(timezone.utc)
+        job.error_message = "Cancelled by operator."
+        db.commit()
+        record_audit(db, actor=user.email, action="job.cancel", owner_id=user.id, project_id=job.project_id, target_ref=job.id)
+    return _serialize_job(job)
+
+
+@router.get("/jobs/{job_id}/events")
+def get_job_events(job_id: str, after_seq: int = 0, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    _require_project(db, user, job.project_id)
+    events = (
+        db.query(JobEvent)
+        .filter(JobEvent.job_id == job.id, JobEvent.seq > after_seq)
+        .order_by(JobEvent.seq)
+        .limit(500)
+        .all()
+    )
+    return [
+        {"seq": e.seq, "event_type": e.event_type, "payload": e.payload, "created_at": e.created_at.isoformat()}
+        for e in events
+    ]
+
+
+@router.get("/jobs/{job_id}/stream")
+async def stream_job_events(job_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    _require_project(db, user, job.project_id)
+
+    async def event_gen():
+        last_seq = 0
+        for _ in range(600):
+            s = SessionLocal()
+            try:
+                evs = (
+                    s.query(JobEvent)
+                    .filter(JobEvent.job_id == job_id, JobEvent.seq > last_seq)
+                    .order_by(JobEvent.seq)
+                    .all()
+                )
+                for ev in evs:
+                    last_seq = ev.seq
+                    data = json.dumps({"seq": ev.seq, "event_type": ev.event_type, "payload": ev.payload, "created_at": ev.created_at.isoformat()})
+                    yield f"data: {data}\n\n"
+                cur = s.query(Job.status).filter(Job.id == job_id).first()
+                if cur and cur[0] in ("Completed", "Failed", "Cancelled", "Timed Out", "Blocked"):
+                    yield f"event: done\ndata: {json.dumps({'status': cur[0]})}\n\n"
+                    break
+            finally:
+                s.close()
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+def _serialize_job(j: Job) -> dict:
+    return {
+        "id": j.id,
+        "project_id": j.project_id,
+        "tool_key": j.tool_key,
+        "tool_version": j.tool_version,
+        "preset": j.preset,
+        "status": j.status,
+        "targets": j.targets_json,
+        "config": j.config_json,
+        "command_preview": j.command_preview,
+        "progress": j.progress,
+        "error_message": j.error_message,
+        "assets_found_count": j.assets_found_count,
+        "findings_found_count": j.findings_found_count,
+        "created_at": j.created_at.isoformat(),
+        "started_at": j.started_at.isoformat() if j.started_at else None,
+        "ended_at": j.ended_at.isoformat() if j.ended_at else None,
+    }
+
+
+# ========================== FINDINGS ==========================
+@router.get("/projects/{project_id}/findings")
+def list_findings(project_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    rows = db.query(Finding).filter(Finding.project_id == proj.id).order_by(desc(Finding.created_at)).all()
+    return [_serialize_finding(f) for f in rows]
+
+
+@router.get("/findings")
+def list_all_findings(project_id: Optional[str] = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws = _get_user_workspace(db, user)
+    proj_ids = [p.id for p in db.query(Project).filter(Project.workspace_id == ws.id).all()]
+    q = db.query(Finding).filter(Finding.project_id.in_(proj_ids)) if proj_ids else db.query(Finding).filter(False)
+    if project_id:
+        q = q.filter(Finding.project_id == project_id)
+    return [_serialize_finding(f) for f in q.order_by(desc(Finding.created_at)).all()]
+
+
+@router.post("/projects/{project_id}/findings")
+def create_finding(project_id: str, req: FindingCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    dedup = hashlib.sha256(f"{proj.id}|{req.title.lower()}|{req.affected_asset.lower()}|{req.endpoint.lower()}".encode()).hexdigest()
+    f = Finding(
+        project_id=proj.id,
+        title=req.title.strip(),
+        severity=req.severity.value,
+        confidence=req.confidence.value,
+        status=req.status.value,
+        affected_asset=req.affected_asset,
+        endpoint=req.endpoint,
+        cve=req.cve,
+        cwe=req.cwe,
+        dedup_hash=dedup,
+        description=req.description,
+        impact=req.impact,
+        reproduction_steps=req.reproduction_steps,
+        remediation=req.remediation,
+        analyst_notes=req.analyst_notes,
+        references_json=req.references,
+    )
+    db.add(f)
+    db.commit()
+    db.refresh(f)
+    record_audit(db, actor=user.email, action="finding.create", owner_id=user.id, project_id=proj.id, target_ref=f.title)
+    return _serialize_finding(f)
+
+
+@router.patch("/findings/{finding_id}")
+def update_finding(finding_id: str, req: FindingUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    f = db.query(Finding).filter(Finding.id == finding_id).first()
+    if not f:
+        raise HTTPException(status_code=404, detail="Finding not found.")
+    _require_project(db, user, f.project_id)
+    for k, v in req.model_dump(exclude_unset=True).items():
+        if hasattr(v, "value"):
+            v = v.value
+        setattr(f, k, v)
+    db.commit()
+    db.refresh(f)
+    record_audit(db, actor=user.email, action="finding.update", owner_id=user.id, project_id=f.project_id, target_ref=f.id, meta={"status": f.status})
+    return _serialize_finding(f)
+
+
+def _serialize_finding(f: Finding) -> dict:
+    return {
+        "id": f.id,
+        "project_id": f.project_id,
+        "title": f.title,
+        "severity": f.severity,
+        "confidence": f.confidence,
+        "status": f.status,
+        "affected_asset": f.affected_asset,
+        "endpoint": f.endpoint,
+        "cve": f.cve,
+        "cwe": f.cwe,
+        "description": f.description,
+        "impact": f.impact,
+        "reproduction_steps": f.reproduction_steps,
+        "remediation": f.remediation,
+        "analyst_notes": f.analyst_notes,
+        "references": f.references_json,
+        "created_at": f.created_at.isoformat(),
+        "updated_at": f.updated_at.isoformat(),
+    }
+
+
+# ========================== CONTROLLED VALIDATION LAB ==========================
+@router.post("/validation/replay")
+def validation_replay(req: ValidationReplayRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, req.project_id)
+    if proj.is_archived or proj.status not in EXECUTABLE_PROJECT_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Replay blocked on project with status '{proj.status}'.")
+    if not proj.authorization_confirmed:
+        raise HTTPException(status_code=400, detail="Project authorization must be confirmed.")
+    if req.finding_id:
+        _require_finding_in_project(db, proj.id, req.finding_id)
+
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    engine = build_scope_engine_for_project(proj, scopes, resolve_dns=settings.SCOPE_RESOLVE_DNS)
+
+    try:
+        res = execute_controlled_replay(
+            scope_engine=engine,
+            method=req.method,
+            url=req.url,
+            headers=req.headers,
+            body=req.body,
+            timeout_seconds=req.timeout_seconds,
+        )
+    except ScopeBlockedError as exc:
+        record_audit(db, actor=user.email, action="validation.replay_blocked", owner_id=user.id, project_id=proj.id, result="blocked", meta={"url": req.url, "reason": str(exc)})
+        raise HTTPException(status_code=403, detail=f"Scope Engine Blocked: {exc}")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Replay failed: {exc}")
+
+    saved_ev = None
+    if req.save_as_evidence:
+        blob = f"=== SANITIZED REQUEST ===\n{res['sanitized_request']}\n\n=== SANITIZED RESPONSE ===\n{res['sanitized_response']}\n".encode("utf-8")
+        unique = uuid.uuid4().hex[:12]
+        key = f"projects/{proj.id}/evidence/replay_{int(datetime.now(timezone.utc).timestamp())}_{unique}.http.txt"
+        sha, size = storage_service.put_bytes(key, blob, "text/plain")
+        ev = Evidence(
+            project_id=proj.id,
+            finding_id=req.finding_id,
+            title=req.evidence_title or f"HTTP Replay {req.method} {req.url[:60]}",
+            evidence_type="http_exchange",
+            filename=os.path.basename(key),
+            storage_key=key,
+            sha256=sha,
+            mime_type="text/plain",
+            size_bytes=size,
+            redaction_state="sanitized",
+            source_tool="validation_lab",
+        )
+        db.add(ev)
+        db.commit()
+        db.refresh(ev)
+        saved_ev = {"id": ev.id, "sha256": ev.sha256}
+
+    record_audit(db, actor=user.email, action="validation.replay", owner_id=user.id, project_id=proj.id, target_ref=req.url)
+    res["saved_evidence"] = saved_ev
+    return res
+
+
+# ========================== REPOSITORY CENTER (F-01 Hardened) ==========================
+@router.get("/repositories")
+def list_repositories(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    resources = ensure_default_resources(db)
+    return [
+        {
+            "id": r.id,
+            "name": r.name,
+            "category": r.category,
+            "source_url": r.source_url,
+            "version": r.version,
+            "pinned_commit": r.pinned_commit,
+            "license": r.license,
+            "checksum": r.checksum,
+            "review_status": r.review_status,
+            "installed": os.path.isdir(r.local_path),
+            "last_checked_at": r.last_checked_at.isoformat(),
+        }
+        for r in resources
+    ]
+
+
+@router.post("/repositories/{repo_name}/sync")
+def trigger_repo_sync(repo_name: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ensure_default_resources(db)
+    try:
+        res = sync_repository(db, repo_name)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    record_audit(db, actor=user.email, action="repository.sync", owner_id=user.id, target_ref=repo_name, meta=res)
+    return res
+
+
+@router.get("/repositories/{repo_name}/files")
+def browse_repo_files(
+    repo_name: str,
+    q: str = "",
+    path: str = "",
+    user: User = Depends(get_current_user),
+):
+    try:
+        return {"repo": repo_name, "path": path, "items": search_repository_files(repo_name, query=q, subpath=path)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/repositories/{repo_name}/preview")
+def preview_repo_file(repo_name: str, path: str = Query(...), user: User = Depends(get_current_user)):
+    try:
+        return read_repository_file_preview(repo_name, path)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+# ========================== EVIDENCE MANAGER (F-10 Hardened) ==========================
+@router.get("/evidence")
+def list_evidence(project_id: Optional[str] = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws = _get_user_workspace(db, user)
+    proj_ids = [p.id for p in db.query(Project).filter(Project.workspace_id == ws.id).all()]
+    q = db.query(Evidence).filter(Evidence.project_id.in_(proj_ids)) if proj_ids else db.query(Evidence).filter(False)
+    if project_id:
+        q = q.filter(Evidence.project_id == project_id)
+    items = q.order_by(desc(Evidence.created_at)).all()
+    return [_serialize_evidence(e) for e in items]
+
+
+@router.post("/projects/{project_id}/evidence")
+async def upload_evidence(
+    project_id: str,
+    title: str = Form(...),
+    evidence_type: str = Form("artifact"),
+    finding_id: Optional[str] = Form(None),
+    redact_text: bool = Form(True),
+    notes: str = Form(""),
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, project_id)
+    if finding_id:
+        _require_finding_in_project(db, proj.id, finding_id)
+
+    raw = await file.read()
+    if len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Evidence file exceeds 25 MB limit.")
+
+    safe_name = os.path.basename(file.filename or "evidence.bin").replace("..", "").replace("/", "_").replace("\\", "_")
+    mime = file.content_type or "application/octet-stream"
+    redaction_state = "raw"
+
+    if redact_text and (mime.startswith("text/") or safe_name.endswith((".txt", ".log", ".json", ".http", ".md", ".xml", ".csv"))):
+        text_sanitized = redact_sensitive(raw.decode("utf-8", errors="replace"))
+        raw = text_sanitized.encode("utf-8")
+        redaction_state = "sanitized"
+
+    unique = uuid.uuid4().hex[:12]
+    key = f"projects/{proj.id}/evidence/{int(datetime.now(timezone.utc).timestamp())}_{unique}_{safe_name}"
+    sha256, size_bytes = storage_service.put_bytes(key, raw, mime)
+
+    ev = Evidence(
+        project_id=proj.id,
+        finding_id=finding_id or None,
+        title=title.strip(),
+        evidence_type=evidence_type,
+        filename=safe_name,
+        storage_key=key,
+        sha256=sha256,
+        mime_type=mime,
+        size_bytes=size_bytes,
+        redaction_state=redaction_state,
+        source_tool="manual",
+        notes=notes,
+    )
+    db.add(ev)
+    db.commit()
+    db.refresh(ev)
+    record_audit(db, actor=user.email, action="evidence.upload", owner_id=user.id, project_id=proj.id, target_ref=ev.id, meta={"sha256": sha256})
+    return _serialize_evidence(ev)
+
+
+@router.get("/evidence/{evidence_id}/download")
+def download_evidence(evidence_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ev = db.query(Evidence).filter(Evidence.id == evidence_id).first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    _require_project(db, user, ev.project_id)
+    try:
+        data = storage_service.get_bytes(ev.storage_key)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Stored artifact missing.")
+    record_audit(db, actor=user.email, action="evidence.download", owner_id=user.id, project_id=ev.project_id, target_ref=ev.id)
+    return Response(
+        content=data,
+        media_type=ev.mime_type,
+        headers={"Content-Disposition": _build_content_disposition(ev.filename)},
+    )
+
+
+@router.get("/evidence/{evidence_id}/verify")
+def verify_evidence(evidence_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ev = db.query(Evidence).filter(Evidence.id == evidence_id).first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    _require_project(db, user, ev.project_id)
+    ok = storage_service.verify_sha256(ev.storage_key, ev.sha256)
+    return {"evidence_id": ev.id, "sha256": ev.sha256, "integrity_valid": ok}
+
+
+def _serialize_evidence(e: Evidence) -> dict:
+    return {
+        "id": e.id,
+        "project_id": e.project_id,
+        "finding_id": e.finding_id,
+        "job_id": e.job_id,
+        "title": e.title,
+        "evidence_type": e.evidence_type,
+        "filename": e.filename,
+        "sha256": e.sha256,
+        "mime_type": e.mime_type,
+        "size_bytes": e.size_bytes,
+        "redaction_state": e.redaction_state,
+        "source_tool": e.source_tool,
+        "notes": e.notes,
+        "created_at": e.created_at.isoformat(),
+    }
+
+
+# ========================== REPORTS (F-11 Hardened) ==========================
+@router.post("/projects/{project_id}/reports")
+def generate_report(project_id: str, req: ReportCreateRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    ext = req.format.value
+
+    if req.selected_finding_ids:
+        for fid in req.selected_finding_ids:
+            _require_finding_in_project(db, proj.id, fid)
+
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    fq = db.query(Finding).filter(Finding.project_id == proj.id)
+    if req.selected_finding_ids:
+        fq = fq.filter(Finding.id.in_(req.selected_finding_ids))
+    findings = fq.all()
+    evidence_list = db.query(Evidence).filter(Evidence.project_id == proj.id).all()
+
+    data, mime = build_report_bytes(
+        project=proj,
+        scopes=scopes,
+        findings=findings,
+        evidence_list=evidence_list,
+        title=req.title,
+        report_type=req.report_type,
+        version=req.version,
+        fmt=ext,
+        executive_summary=req.executive_summary,
+        methodology_notes=req.methodology_notes,
+    )
+
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "_", req.version or "1.0")[:32]
+    unique = uuid.uuid4().hex[:12]
+    key = f"projects/{proj.id}/reports/report_{int(datetime.now(timezone.utc).timestamp())}_{unique}_v{safe_ver}.{ext}"
+    sha256, _ = storage_service.put_bytes(key, data, mime)
+
+    rep = Report(
+        project_id=proj.id,
+        title=req.title,
+        report_type=req.report_type,
+        version=req.version,
+        format=ext,
+        executive_summary=req.executive_summary,
+        methodology_notes=req.methodology_notes,
+        selected_finding_ids=[f.id for f in findings],
+        storage_key=key,
+        sha256=sha256,
+    )
+    db.add(rep)
+    db.commit()
+    db.refresh(rep)
+    record_audit(db, actor=user.email, action="report.export", owner_id=user.id, project_id=proj.id, target_ref=rep.id, meta={"format": ext})
+    return _serialize_report(rep)
+
+
+@router.get("/reports")
+def list_reports(project_id: Optional[str] = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws = _get_user_workspace(db, user)
+    proj_ids = [p.id for p in db.query(Project).filter(Project.workspace_id == ws.id).all()]
+    q = db.query(Report).filter(Report.project_id.in_(proj_ids)) if proj_ids else db.query(Report).filter(False)
+    if project_id:
+        q = q.filter(Report.project_id == project_id)
+    return [_serialize_report(r) for r in q.order_by(desc(Report.created_at)).all()]
+
+
+@router.get("/reports/{report_id}/download")
+def download_report(report_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rep = db.query(Report).filter(Report.id == report_id).first()
+    if not rep:
+        raise HTTPException(status_code=404, detail="Report not found.")
+    _require_project(db, user, rep.project_id)
+    data = storage_service.get_bytes(rep.storage_key)
+    mime_map = {
+        "pdf": "application/pdf",
+        "html": "text/html",
+        "md": "text/markdown",
+        "json": "application/json",
+        "csv": "text/csv",
+    }
+    fname = f"POLEAXE_{rep.title.replace(' ', '_')}_v{rep.version}.{rep.format}"
+    return Response(
+        content=data,
+        media_type=mime_map.get(rep.format, "application/octet-stream"),
+        headers={"Content-Disposition": _build_content_disposition(fname)},
+    )
+
+
+def _serialize_report(r: Report) -> dict:
+    return {
+        "id": r.id,
+        "project_id": r.project_id,
+        "title": r.title,
+        "report_type": r.report_type,
+        "version": r.version,
+        "status": r.status,
+        "format": r.format,
+        "sha256": r.sha256,
+        "finding_count": len(r.selected_finding_ids or []),
+        "created_at": r.created_at.isoformat(),
+    }
+
+
+# ========================== AUDIT LOGS & SETTINGS ==========================
+@router.get("/audit-events")
+def list_audit_events(limit: int = 100, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws = _get_user_workspace(db, user)
+    proj_ids = [p.id for p in db.query(Project).filter(Project.workspace_id == ws.id).all()]
+    events = (
+        db.query(AuditEvent)
+        .filter((AuditEvent.owner_id == user.id) | (AuditEvent.project_id.in_(proj_ids) if proj_ids else False))
+        .order_by(desc(AuditEvent.timestamp))
+        .limit(min(limit, 500))
+        .all()
+    )
+    return [
+        {
+            "id": e.id,
+            "actor": e.actor,
+            "action": e.action,
+            "project_id": e.project_id,
+            "target_ref": e.target_ref,
+            "result": e.result,
+            "correlation_id": e.correlation_id,
+            "meta": e.meta,
+            "prev_hash": e.prev_hash,
+            "event_hash": e.event_hash,
+            "timestamp": e.timestamp.isoformat(),
+        }
+        for e in events
+    ]
+
+
+@router.get("/audit-events/verify")
+def verify_audit_events(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return verify_audit_chain(db)
+
+
+@router.get("/settings/system")
+def system_settings(user: User = Depends(get_current_user)):
+    return {
+        "version": settings.APP_VERSION,
+        "environment": settings.ENVIRONMENT,
+        "execution_mode": settings.EXECUTION_MODE,
+        "storage_backend": settings.STORAGE_BACKEND,
+        "scope_resolve_dns": settings.SCOPE_RESOLVE_DNS,
+        "allow_private_lab": settings.ALLOW_PRIVATE_LAB,
+        "allowed_lab_cidrs": settings.parsed_lab_cidrs(),
+        "cookie_secure": settings.COOKIE_SECURE,
+        "allow_public_registration": settings.ALLOW_PUBLIC_REGISTRATION,
+        "repositories_dir": settings.REPOSITORIES_DIR,
+    }

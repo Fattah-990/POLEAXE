@@ -1,0 +1,77 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --px-bg: 11 18 32;          /* #0B1220 */
+  --px-surface: 17 27 46;     /* #111B2E */
+  --px-elevated: 23 36 58;    /* #17243A */
+  --px-border: 38 54 79;      /* #26364F */
+  --px-text: 232 238 247;     /* #E8EEF7 */
+  --px-muted: 155 170 192;    /* #9BAAC0 */
+  --px-accent: 56 189 248;    /* #38BDF8 */
+  --px-brand: 249 115 22;     /* #F97316 Ember Orange matching POLEAXE logo */
+  --px-success: 52 211 153;   /* #34D399 */
+  --px-warning: 251 191 36;   /* #FBBF24 */
+  --px-danger: 248 113 113;   /* #F87171 */
+  --px-info: 167 139 250;     /* #A78BFA */
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --px-bg: 248 250 252;       /* #F8FAFC */
+  --px-surface: 255 255 255;  /* #FFFFFF */
+  --px-elevated: 241 245 249; /* #F1F5F9 */
+  --px-border: 203 213 225;   /* #CBD5E1 */
+  --px-text: 15 23 42;        /* #0F172A */
+  --px-muted: 71 85 105;      /* #475569 */
+  --px-accent: 2 132 199;     /* #0284C7 */
+  --px-brand: 234 88 12;      /* #EA580C */
+  --px-success: 5 150 105;    /* #059669 */
+  --px-warning: 217 119 6;    /* #D97706 */
+  --px-danger: 220 38 38;     /* #DC2626 */
+  --px-info: 124 58 237;      /* #7C3AED */
+}
+
+body {
+  background-color: rgb(var(--px-bg));
+  color: rgb(var(--px-text));
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: rgb(var(--px-bg));
+}
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--px-border));
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--px-accent));
+}
+
+.px-card {
+  @apply bg-px-surface border border-px-border rounded-xl;
+}
+.px-elevated {
+  @apply bg-px-elevated border border-px-border rounded-lg;
+}
+.px-input {
+  @apply w-full bg-px-bg border border-px-border rounded-lg px-3 py-2 text-sm text-px-text placeholder-px-muted/60 focus:outline-none focus:border-px-accent focus:ring-1 focus:ring-px-accent/40 transition;
+}
+.px-btn-primary {
+  @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-px-accent text-white font-semibold text-sm hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition;
+}
+.px-btn-secondary {
+  @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-px-elevated border border-px-border text-px-text font-medium text-sm hover:border-px-accent/60 disabled:opacity-50 transition;
+}
+.px-btn-danger {
+  @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-px-danger/15 border border-px-danger/40 text-px-danger font-medium text-sm hover:bg-px-danger/25 disabled:opacity-50 transition;
+}
