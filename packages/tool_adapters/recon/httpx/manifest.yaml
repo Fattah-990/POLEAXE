@@ -1,0 +1,7 @@
+tool_key: httpx
+version: 1.0.0
+schema_version: "2.0"
+min_core_version: "1.0.3"
+worker_pool: go-core
+trust_tier: official
+hash_sha256: 824f64f46c6ae39009bae38a1b309e107c8d20478d88d633ca6ab43033990bd3

@@ -1,0 +1,18 @@
+# POLEAXE v1.0.2 Hardened Python Dependencies
+fastapi>=0.116.1,<2.0.0
+starlette>=0.47.2,<2.0.0
+uvicorn[standard]==0.32.1
+sqlalchemy==2.0.36
+alembic==1.14.1
+psycopg2-binary==2.9.10
+pydantic==2.10.3
+pydantic-settings==2.6.1
+python-multipart==0.0.34
+PyJWT==2.15.1
+celery==5.4.0
+redis==5.2.1
+httpx==0.28.1
+boto3==1.35.76
+reportlab==4.2.5
+pytest==9.2.0
+cryptography>=42.0.0

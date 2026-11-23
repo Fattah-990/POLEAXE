@@ -1,0 +1,7 @@
+tool_key: dummy_probe
+version: 1.0.0
+schema_version: "2.0"
+min_core_version: "1.0.3"
+worker_pool: go-core
+trust_tier: official
+hash_sha256: 50f2ef8fe593b40b5cec1cd5c55baee2dfa9dfb9744b12796c871a52ddf431a6

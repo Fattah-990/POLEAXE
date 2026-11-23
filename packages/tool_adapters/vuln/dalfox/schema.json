@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DalfoxCanonicalFinding",
+  "type": "object",
+  "required": ["schema_version", "entity_type", "title", "category", "severity", "url"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "entity_type": {"const": "finding"},
+    "title": {"type": "string"},
+    "category": {"type": "string"},
+    "severity": {"type": "string"},
+    "url": {"type": "string"},
+    "parameter": {"type": "string"}
+  }
+}

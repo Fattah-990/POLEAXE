@@ -1,0 +1,4 @@
+capabilities:
+  - name: http_probe
+    risk_class: low_impact_active
+    description: Probe HTTP/HTTPS aktif ringan, status code, title, dan deteksi teknologi

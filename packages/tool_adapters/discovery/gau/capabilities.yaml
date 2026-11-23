@@ -1,0 +1,4 @@
+capabilities:
+  - name: historical_url_mining
+    risk_class: passive
+    description: Pengumpulan URL dan parameter historis secara pasif

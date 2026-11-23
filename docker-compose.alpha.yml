@@ -1,0 +1,174 @@
+services:
+  postgres-alpha:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: poleaxe_alpha
+      POSTGRES_USER: poleaxe
+      POSTGRES_PASSWORD: alpha_db_password_isolated
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U poleaxe"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - control_plane
+
+  redis-alpha:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - control_plane
+
+  egress-gateway:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: ["python3", "-m", "apps.egress.main"]
+    working_dir: /opt/poleaxe
+    environment:
+      PYTHONPATH: /opt/poleaxe
+      EGRESS_PROXY_PORT: "8080"
+      EGRESS_CONTROL_PORT: "8081"
+    volumes:
+      - ./apps:/opt/poleaxe/apps:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/internal/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - control_plane
+      - execution_net
+      - egress_wan_net
+
+  api-internal-callback:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: ["python3", "-m", "apps.api.app.internal_callback.main"]
+    working_dir: /opt/poleaxe
+    environment:
+      PYTHONPATH: /opt/poleaxe
+      INTERNAL_CALLBACK_PORT: "8090"
+      EGRESS_CONTROL_URL: "http://egress-gateway:8081"
+      CONTROL_INTERNAL_SECRET: "poleaxe-alpha-control-secret"
+      INTERNAL_JWT_SECRET: "poleaxe-alpha-internal-jwt-secret-32b!"
+      WORKER_HMAC_SECRETS: '{"go-core-01":"alpha-go-secret","py-validate-01":"alpha-py-secret"}'
+      ARTIFACT_ROOT: "/tmp/poleaxe_artifacts"
+    volumes:
+      - ./apps:/opt/poleaxe/apps:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres-alpha:
+        condition: service_healthy
+      redis-alpha:
+        condition: service_healthy
+      egress-gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/internal/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - control_plane
+      - execution_net
+
+  worker-go-core:
+    build:
+      context: .
+      dockerfile: workers/execution/Dockerfile
+    entrypoint: ["python3", "-m", "apps.worker.main"]
+    working_dir: /opt/poleaxe
+    init: true
+    # ZERO DATABASE_URL, ZERO REDIS_URL, ZERO S3_SECRET_KEY, ZERO .env
+    environment:
+      PYTHONPATH: /opt/poleaxe
+      WORKER_ID: "go-core-01"
+      WORKER_POOL: "go-core"
+      WORKER_HMAC_SECRET: "alpha-go-secret"
+      CALLBACK_BASE_URL: "http://api-internal-callback:8090"
+      HTTP_PROXY: "http://egress-gateway:8080"
+      HTTPS_PROXY: "http://egress-gateway:8080"
+      NO_PROXY: "api-internal-callback,localhost,127.0.0.1"
+      POLL_INTERVAL_SEC: "0.5"
+    volumes:
+      - ./apps:/opt/poleaxe/apps:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 768m
+    depends_on:
+      api-internal-callback:
+        condition: service_healthy
+      egress-gateway:
+        condition: service_healthy
+    networks:
+      - execution_net
+
+  worker-py-validate:
+    build:
+      context: .
+      dockerfile: workers/execution/Dockerfile
+    entrypoint: ["python3", "-m", "apps.worker.main"]
+    working_dir: /opt/poleaxe
+    init: true
+    environment:
+      PYTHONPATH: /opt/poleaxe
+      WORKER_ID: "py-validate-01"
+      WORKER_POOL: "py-validate"
+      WORKER_HMAC_SECRET: "alpha-py-secret"
+      CALLBACK_BASE_URL: "http://api-internal-callback:8090"
+      HTTP_PROXY: "http://egress-gateway:8080"
+      HTTPS_PROXY: "http://egress-gateway:8080"
+      NO_PROXY: "api-internal-callback,localhost,127.0.0.1"
+      POLL_INTERVAL_SEC: "0.5"
+    volumes:
+      - ./apps:/opt/poleaxe/apps:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 768m
+    depends_on:
+      api-internal-callback:
+        condition: service_healthy
+      egress-gateway:
+        condition: service_healthy
+    networks:
+      - execution_net
+
+networks:
+  control_plane:
+    driver: bridge
+  execution_net:
+    driver: bridge
+    internal: true
+  egress_wan_net:
+    driver: bridge

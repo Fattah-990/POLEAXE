@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HttpxCanonicalService",
+  "type": "object",
+  "required": ["schema_version", "entity_type", "url"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "entity_type": {"const": "service"},
+    "url": {"type": "string"},
+    "status_code": {"type": "integer"},
+    "title": {"type": "string"},
+    "technologies": {"type": "array", "items": {"type": "string"}}
+  }
+}

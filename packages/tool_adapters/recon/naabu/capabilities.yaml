@@ -1,0 +1,4 @@
+capabilities:
+  - name: port_scan_connect
+    risk_class: low_impact_active
+    description: TCP Connect port scan (-s c) tanpa membutuhkan CAP_NET_RAW

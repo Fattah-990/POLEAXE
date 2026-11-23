@@ -1,0 +1,1 @@
+{"type":"V","severity":"High","param":"tab","data":"https://app.example.test/api/v1/profile?tab=%22%3E%3Csvg/onload=alert(1)%3E"}

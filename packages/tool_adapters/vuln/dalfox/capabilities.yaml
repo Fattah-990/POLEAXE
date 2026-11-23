@@ -1,0 +1,4 @@
+capabilities:
+  - name: xss_targeted_validation
+    risk_class: controlled_validation
+    description: Validasi XSS terarah pada parameter kandidat (wajib human approval)

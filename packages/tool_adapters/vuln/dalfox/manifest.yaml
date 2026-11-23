@@ -1,0 +1,7 @@
+tool_key: dalfox
+version: 1.0.0
+schema_version: "2.0"
+min_core_version: "1.0.3"
+worker_pool: go-core
+trust_tier: official
+hash_sha256: 7875fff7ef3bf3b551a2cfe0410e8483152730aa11ff9c8ba5240577e6b7a3a1

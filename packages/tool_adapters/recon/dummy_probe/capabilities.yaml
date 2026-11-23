@@ -1,0 +1,10 @@
+capabilities:
+  - name: http_probe
+    risk_class: low_impact_active
+    description: Probe status HTTP/HTTPS ringan terhadap host in-scope
+  - name: active_fuzz
+    risk_class: active
+    description: Fuzzing direktori aktif
+  - name: controlled_exploit_check
+    risk_class: controlled_validation
+    description: Validasi eksploitasi terkontrol yang membutuhkan approval

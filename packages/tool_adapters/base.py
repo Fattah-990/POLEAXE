@@ -1,0 +1,313 @@
+"""
+POLEAXE Tool Adapter Base Contract (Blueprint Section 9)
+- Strict argv list execution with shell=False (NO bash -c, NO shell interpolation)
+- Parameter schema validation & safe presets
+- Output redaction for tokens, cookies, API keys, passwords
+- Real-time line streaming callback + timeout & cancellation support
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import queue
+import signal
+import subprocess
+import threading
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+from packages.scope_engine.engine import ScopeEngine, ScopeBlockedError
+
+
+SECRET_PATTERNS = [
+    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\r\n\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:set-)?cookie\s*:\s*)[^\r\n]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|secret|token|password|passwd|access_token)\s*[=:]\s*)[^\s&\"',\r\n]+"), r"\1[REDACTED]"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"ghp_[A-Za-z0-9]{36}"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "[REDACTED_JWT]"),
+]
+
+
+def redact_sensitive(text: str) -> str:
+    if not text:
+        return text
+    redacted = text
+    for pattern, repl in SECRET_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
+
+
+@dataclass
+class NormalizedAsset:
+    asset_type: str  # domain, subdomain, url, ip, endpoint
+    canonical_value: str
+    source_tool: str
+    confidence: str = "medium"
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class NormalizedFinding:
+    title: str
+    severity: str       # critical, high, medium, low, info
+    confidence: str     # high, medium, low
+    affected_asset: str
+    endpoint: str = ""
+    description: str = ""
+    impact: str = ""
+    remediation: str = ""
+    cve: Optional[str] = None
+    cwe: Optional[str] = None
+    references: List[str] = field(default_factory=list)
+    raw_evidence: str = ""
+    source_tool: str = ""
+
+
+@dataclass
+class ExecutionContext:
+    job_id: str
+    work_dir: str
+    timeout_seconds: int = 300
+    env_overrides: Dict[str, str] = field(default_factory=dict)
+    on_log: Optional[Callable[[str, str], None]] = None  # (stream, line)
+    is_cancelled: Optional[Callable[[], bool]] = None
+    repositories_dir: str = "/data/repositories"
+
+
+@dataclass
+class ExecutionResult:
+    exit_code: int
+    stdout: str
+    stderr: str
+    duration_seconds: float
+    timed_out: bool = False
+    cancelled: bool = False
+    binary_missing: bool = False
+    artifacts: Dict[str, str] = field(default_factory=dict)
+
+
+class ToolAdapter(ABC):
+    tool_key: str = ""
+    name: str = ""
+    category: str = ""  # reconnaissance, scanning, validation
+    binary_name: str = ""
+    adapter_version: str = "1.0.0"
+    risk_class: str = "low"  # low, medium, high
+    requires_explicit_approval: bool = False
+    description: str = ""
+    official_source: str = ""
+    license: str = ""
+    default_preset: str = "safe"
+
+    @abstractmethod
+    def get_presets(self) -> Dict[str, Dict[str, Any]]:
+        """Return named safe presets with impact descriptions and parameter defaults."""
+
+    @abstractmethod
+    def get_schema(self) -> Dict[str, Any]:
+        """Return JSON-serializable UI form schema for schema-driven frontend rendering."""
+
+    @abstractmethod
+    def validate_config(
+        self,
+        config: Dict[str, Any],
+        targets: List[str],
+        scope_engine: ScopeEngine,
+        explicit_approval: bool = False,
+    ) -> Dict[str, Any]:
+        """Validate targets against ScopeEngine and sanitize/bound all parameters."""
+
+    @abstractmethod
+    def build_argv(self, validated_config: Dict[str, Any], targets: List[str], work_dir: str) -> List[str]:
+        """Build safe argument array (shell=False). Never accept raw user shell strings."""
+
+    def format_command_preview(self, argv: List[str]) -> str:
+        """Human-readable, redacted preview of the exact argv command."""
+        return redact_sensitive(" ".join(shlex.quote(arg) for arg in argv))
+
+    def check_binary(self) -> Optional[str]:
+        return shutil.which(self.binary_name)
+
+    def execute(self, argv: List[str], ctx: ExecutionContext) -> ExecutionResult:
+        """
+        Execute binary directly via subprocess.Popen(argv, shell=False).
+        Uses concurrent stdout/stderr reader threads + bounded queue to eliminate
+        pipe deadlocks and guarantee responsive timeout & cancellation even when
+        child processes emit no newlines.
+        """
+        start = time.monotonic()
+        binary_path = self.check_binary()
+        if not binary_path:
+            msg = (
+                f"Tool binary '{self.binary_name}' is not installed in this execution container. "
+                f"Ensure you are running inside the POLEAXE hardened worker container (workers/execution/Dockerfile)."
+            )
+            if ctx.on_log:
+                ctx.on_log("stderr", msg)
+            return ExecutionResult(
+                exit_code=127,
+                stdout="",
+                stderr=msg,
+                duration_seconds=time.monotonic() - start,
+                binary_missing=True,
+            )
+
+        safe_argv = [binary_path] + argv[1:]
+        os.makedirs(ctx.work_dir, exist_ok=True)
+
+        # Minimal clean environment; never expose backend secrets
+        clean_env = {
+            "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+            "HOME": ctx.work_dir,
+            "TMPDIR": ctx.work_dir,
+            "LANG": "C.UTF-8",
+        }
+        clean_env.update(ctx.env_overrides)
+
+        stdout_lines: List[str] = []
+        stderr_lines: List[str] = []
+        timed_out = False
+        cancelled = False
+        max_lines_per_stream = 20_000
+
+        proc = subprocess.Popen(
+            safe_argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            cwd=ctx.work_dir,
+            env=clean_env,
+            shell=False,  # STRICT SECURITY REQUIREMENT: NEVER True
+            text=True,
+            errors="replace",
+            bufsize=1,
+            start_new_session=True,
+        )
+
+        event_q: "queue.Queue[Optional[tuple[str, str]]]" = queue.Queue(maxsize=4096)
+
+        def _reader(stream_name: str, pipe):
+            try:
+                for raw_line in iter(pipe.readline, ""):
+                    clean = redact_sensitive(raw_line.rstrip("\r\n"))
+                    try:
+                        event_q.put((stream_name, clean), timeout=1.0)
+                    except queue.Full:
+                        # Drop excess lines under extreme flood rather than deadlocking the child
+                        pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+                try:
+                    event_q.put((stream_name, "__EOF__"), timeout=1.0)
+                except queue.Full:
+                    pass
+
+        t_out = threading.Thread(target=_reader, args=("stdout", proc.stdout), daemon=True)
+        t_err = threading.Thread(target=_reader, args=("stderr", proc.stderr), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        def _terminate_process_group():
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        eof_streams = set()
+        try:
+            deadline = start + ctx.timeout_seconds
+            while True:
+                # Drain any queued output lines with short 100ms timeout
+                try:
+                    stream_name, line = event_q.get(timeout=0.1)
+                    if line == "__EOF__":
+                        eof_streams.add(stream_name)
+                    else:
+                        target_list = stdout_lines if stream_name == "stdout" else stderr_lines
+                        if len(target_list) < max_lines_per_stream:
+                            target_list.append(line)
+                        if ctx.on_log:
+                            ctx.on_log(stream_name, line)
+                except queue.Empty:
+                    pass
+
+                # Responsive cancellation check (never blocked on readline)
+                if not cancelled and not timed_out and ctx.is_cancelled and ctx.is_cancelled():
+                    cancelled = True
+                    _terminate_process_group()
+                    break
+
+                # Responsive timeout check (never blocked on readline)
+                if not cancelled and not timed_out and time.monotonic() > deadline:
+                    timed_out = True
+                    _terminate_process_group()
+                    break
+
+                if proc.poll() is not None and len(eof_streams) >= 2 and event_q.empty():
+                    break
+
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+
+            # Drain remaining buffered lines after exit
+            while not event_q.empty():
+                try:
+                    stream_name, line = event_q.get_nowait()
+                    if line == "__EOF__":
+                        continue
+                    target_list = stdout_lines if stream_name == "stdout" else stderr_lines
+                    if len(target_list) < max_lines_per_stream:
+                        target_list.append(line)
+                    if ctx.on_log:
+                        ctx.on_log(stream_name, line)
+                except queue.Empty:
+                    break
+        finally:
+            if proc.poll() is None:
+                _terminate_process_group()
+
+        return ExecutionResult(
+            exit_code=proc.returncode if proc.returncode is not None else -1,
+            stdout="\n".join(stdout_lines),
+            stderr="\n".join(stderr_lines),
+            duration_seconds=round(time.monotonic() - start, 3),
+            timed_out=timed_out,
+            cancelled=cancelled,
+        )
+
+    @abstractmethod
+    def parse_and_normalize(
+        self, result: ExecutionResult, work_dir: str
+    ) -> Dict[str, Any]:
+        """Parse raw stdout/artifacts into {'assets': [...], 'findings': [...]}."""
+
+    def _validate_all_targets(self, targets: List[str], scope_engine: ScopeEngine) -> List[str]:
+        if not targets:
+            raise ValueError("At least one target is required.")
+        validated = []
+        for t in targets:
+            res = scope_engine.assert_allowed(t)
+            validated.append(t.strip())
+        return validated

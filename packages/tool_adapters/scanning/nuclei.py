@@ -1,0 +1,223 @@
+from __future__ import annotations
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any, Dict, List
+from packages.scope_engine.engine import ScopeEngine
+from packages.tool_adapters.base import (
+    ExecutionResult,
+    NormalizedFinding,
+    ToolAdapter,
+)
+
+ALLOWED_SEVERITIES = {"info", "low", "medium", "high", "critical"}
+ALLOWED_TAGS_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+# Block intrusive/DoS/code-execution/credential/exploit template tags by default (F-09)
+BLOCKED_TAGS = {
+    "dos",
+    "fuzz",
+    "intrusive",
+    "code",
+    "headless",
+    "bruteforce",
+    "default-login",
+    "rce",
+    "sqli",
+    "takeover",
+}
+
+
+class NucleiAdapter(ToolAdapter):
+    tool_key = "nuclei"
+    name = "Nuclei"
+    category = "scanning"
+    binary_name = "nuclei"
+    adapter_version = "1.0.2"
+    risk_class = "medium"
+    requires_explicit_approval = False
+    description = "Curated template-based vulnerability scanner with pinned templates, Interactsh disabled (-ni), redirect blocking (-dr), and strict tag exclusions."
+    official_source = "https://github.com/projectdiscovery/nuclei"
+    license = "MIT"
+    default_preset = "safe-web-check"
+
+    def get_presets(self) -> Dict[str, Dict[str, Any]]:
+        return {
+            "safe-web-check": {
+                "label": "Safe Web Hygiene & Misconfig",
+                "impact": "Low-impact checks for headers, TLS, exposed panels, and misconfigurations (10 req/s).",
+                "severities": ["info", "low", "medium"],
+                "tags": ["misconfig", "exposure", "tech", "ssl"],
+                "rate_limit": 10,
+                "concurrency": 5,
+                "timeout_seconds": 300,
+            },
+            "cve-focused": {
+                "label": "Curated CVE Detection",
+                "impact": "Medium-impact non-intrusive CVE fingerprinting (15 req/s).",
+                "severities": ["medium", "high", "critical"],
+                "tags": ["cve"],
+                "rate_limit": 15,
+                "concurrency": 10,
+                "timeout_seconds": 420,
+            },
+        }
+
+    def get_schema(self) -> Dict[str, Any]:
+        return {
+            "fields": [
+                {
+                    "name": "severities",
+                    "label": "Target Severities",
+                    "type": "multiselect",
+                    "options": ["info", "low", "medium", "high", "critical"],
+                    "default": ["info", "low", "medium"],
+                },
+                {
+                    "name": "tags",
+                    "label": "Template Tags (comma-separated, e.g. cve,misconfig,exposure)",
+                    "type": "tags",
+                    "default": ["misconfig", "exposure"],
+                },
+                {"name": "rate_limit", "label": "Rate Limit (req/sec)", "type": "number", "min": 1, "max": 50, "default": 10},
+                {"name": "concurrency", "label": "Concurrency", "type": "number", "min": 1, "max": 20, "default": 5},
+                {"name": "template_path", "label": "Custom Curated Template Path (Optional)", "type": "repo_file", "repo": "nuclei-templates", "default": ""},
+            ]
+        }
+
+    def _resolve_pinned_template_path(self, template_path: str) -> str:
+        repo_base = Path(os.environ.get("REPOSITORIES_DIR", "/data/repositories")).resolve()
+        tpl_root = (repo_base / "nuclei-templates").resolve()
+        if not template_path:
+            return str(tpl_root)
+        if ".." in template_path or template_path.startswith("/") or "\\" in template_path or "\x00" in template_path:
+            raise ValueError("template_path must be a safe relative path within curated nuclei-templates.")
+        candidate = (tpl_root / template_path).resolve()
+        if not candidate.is_relative_to(tpl_root):
+            raise ValueError("template_path escapes curated nuclei-templates boundary.")
+        return str(candidate)
+
+    def validate_config(
+        self,
+        config: Dict[str, Any],
+        targets: List[str],
+        scope_engine: ScopeEngine,
+        explicit_approval: bool = False,
+    ) -> Dict[str, Any]:
+        self._validate_all_targets(targets, scope_engine)
+        preset = self.get_presets().get(config.get("preset", self.default_preset), self.get_presets()[self.default_preset])
+
+        severities = [s.lower() for s in config.get("severities", preset["severities"])]
+        if not severities or not set(severities).issubset(ALLOWED_SEVERITIES):
+            raise ValueError(f"Invalid severities. Allowed: {sorted(ALLOWED_SEVERITIES)}")
+
+        raw_tags = config.get("tags", preset["tags"])
+        if isinstance(raw_tags, str):
+            tags = [t.strip().lower() for t in raw_tags.split(",") if t.strip()]
+        else:
+            tags = [str(t).strip().lower() for t in raw_tags if str(t).strip()]
+
+        for tag in tags:
+            if not ALLOWED_TAGS_RE.match(tag):
+                raise ValueError(f"Invalid tag format: {tag}")
+            if tag in BLOCKED_TAGS:
+                raise ValueError(f"Tag '{tag}' is blocked by POLEAXE safety policy.")
+
+        rate_limit = int(config.get("rate_limit", preset["rate_limit"]))
+        concurrency = int(config.get("concurrency", preset["concurrency"]))
+        if not (1 <= rate_limit <= 50):
+            raise ValueError("rate_limit must be between 1 and 50")
+        if not (1 <= concurrency <= 20):
+            raise ValueError("concurrency must be between 1 and 20")
+
+        template_path = str(config.get("template_path", "")).strip()
+        if template_path:
+            self._resolve_pinned_template_path(template_path)
+
+        return {
+            "severities": severities,
+            "tags": tags,
+            "rate_limit": rate_limit,
+            "concurrency": concurrency,
+            "template_path": template_path,
+            "timeout_seconds": preset["timeout_seconds"],
+        }
+
+    def build_argv(self, validated_config: Dict[str, Any], targets: List[str], work_dir: str) -> List[str]:
+        os.makedirs(work_dir, exist_ok=True)
+        targets_file = os.path.join(work_dir, "nuclei_targets.txt")
+        with open(targets_file, "w", encoding="utf-8") as f:
+            for t in targets:
+                url = t if "://" in t else f"https://{t}"
+                f.write(url + "\n")
+
+        pinned_tpl = self._resolve_pinned_template_path(validated_config.get("template_path", ""))
+
+        argv = [
+            self.binary_name,
+            "-l", targets_file,
+            "-t", pinned_tpl,                             # Always pin to curated templates dir (F-04)
+            "-ni",                                        # Disable Interactsh / OOB exfiltration (F-04)
+            "-dr",                                        # Disable redirects to prevent out-of-scope SSRF (F-04)
+            "-jsonl",
+            "-silent",
+            "-nc",
+            "-rl", str(validated_config["rate_limit"]),
+            "-c", str(validated_config["concurrency"]),
+            "-severity", ",".join(validated_config["severities"]),
+            "-etags", ",".join(sorted(BLOCKED_TAGS)),     # Always exclude dangerous templates (F-09)
+            "-disable-update-check",
+        ]
+        if validated_config.get("tags"):
+            argv.extend(["-tags", ",".join(validated_config["tags"])])
+        return argv
+
+    def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:
+        findings: List[NormalizedFinding] = []
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            info = item.get("info", {}) or {}
+            classification = info.get("classification", {}) or {}
+            cves = classification.get("cve-id") or []
+            cwes = classification.get("cwe-id") or []
+            cve_str = cves[0] if isinstance(cves, list) and cves else (cves if isinstance(cves, str) else None)
+            cwe_str = cwes[0] if isinstance(cwes, list) and cwes else (cwes if isinstance(cwes, str) else None)
+
+            refs = info.get("reference") or []
+            if isinstance(refs, str):
+                refs = [refs]
+
+            severity = (info.get("severity") or "info").lower()
+            if severity not in ALLOWED_SEVERITIES:
+                severity = "info"
+
+            findings.append(
+                NormalizedFinding(
+                    title=info.get("name") or item.get("template-id", "Nuclei Detection"),
+                    severity=severity,
+                    confidence="medium",
+                    affected_asset=item.get("host") or item.get("matched-at", ""),
+                    endpoint=item.get("matched-at") or item.get("url", ""),
+                    description=info.get("description") or f"Detected by Nuclei template {item.get('template-id')}.",
+                    impact="Requires analyst verification in Controlled Validation Lab to confirm exploitability.",
+                    remediation=info.get("remediation") or "Review affected endpoint configuration and apply vendor security patch.",
+                    cve=cve_str,
+                    cwe=cwe_str,
+                    references=refs[:10],
+                    raw_evidence=json.dumps({
+                        "template_id": item.get("template-id"),
+                        "matcher_name": item.get("matcher-name"),
+                        "matched_at": item.get("matched-at"),
+                        "extracted_results": item.get("extracted-results"),
+                    }, indent=2),
+                    source_tool="nuclei",
+                )
+            )
+        return {"assets": [], "findings": findings}

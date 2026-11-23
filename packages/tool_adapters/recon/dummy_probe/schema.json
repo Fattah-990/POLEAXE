@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DummyProbeOutput",
+  "type": "object",
+  "required": ["host", "status_code"],
+  "properties": {
+    "host": {"type": "string"},
+    "status_code": {"type": "integer"}
+  }
+}
