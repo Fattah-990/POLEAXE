@@ -3,6 +3,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from apps.api.app.databus.bus import ConfidenceState, UniversalDataBus
+from apps.api.app.hunt.engine import (
+    ACCESS_CONTROL_PARAM_HINTS,
+    CRITICAL_AUTH_PARAM_HINTS,
+    CRITICAL_PATH_HINTS,
+    MISCONFIG_PATH_HINTS,
+    REDIRECT_SSRF_PARAM_HINTS,
+    SENSITIVE_PARAM_HINTS,
+)
+
+
+SEVERITY_ORDER = ("none", "low", "medium", "high", "critical")
 
 
 @dataclass
@@ -16,10 +27,15 @@ class CorrelationCluster:
     finding_keys: list[str] = field(default_factory=list)
     confidence_states: list[str] = field(default_factory=list)
     signals: list[str] = field(default_factory=list)
+    severity_breakdown: dict[str, int] = field(default_factory=lambda: {"low": 0, "medium": 0, "high": 0, "critical": 0})
+    highest_severity: str = "none"
+    surface_perspectives: list[str] = field(default_factory=list)
+    verified_finding_count: int = 0
+    unverified_finding_count: int = 0
 
 
 class IntelligenceCorrelator:
-    """Mengorelasikan Observation, Service, Endpoint, Parameter, dan Finding lintas tool."""
+    """Mengorelasikan Observation, Service, Endpoint, Parameter, dan Finding lintas tool & severity."""
 
     def correlate(self, bus: UniversalDataBus) -> list[CorrelationCluster]:
         clusters: list[CorrelationCluster] = []
@@ -52,6 +68,44 @@ class IntelligenceCorrelator:
                 score += 20
                 signals.append("human_verified_finding")
 
+            sev_breakdown = {"low": 0, "medium": 0, "high": 0, "critical": 0}
+            verified_count = 0
+            unverified_count = 0
+            for _, f in findings:
+                raw_sev = str(getattr(f, "severity", "medium") or "medium").lower()
+                if raw_sev in ("info", "informational"):
+                    raw_sev = "low"
+                if raw_sev in sev_breakdown:
+                    sev_breakdown[raw_sev] += 1
+                if f.confidence_state == ConfidenceState.VERIFIED:
+                    verified_count += 1
+                else:
+                    unverified_count += 1
+
+            highest_sev = "none"
+            for tier in ("critical", "high", "medium", "low"):
+                if sev_breakdown[tier] > 0:
+                    highest_sev = tier
+                    break
+
+            perspectives: set[str] = set()
+            if eps or tools:
+                perspectives.add("surface_discovery")
+            if any(any(h in e.path.lower() for h in MISCONFIG_PATH_HINTS) for e in eps):
+                perspectives.add("misconfiguration")
+            for p in params:
+                pname = p.name.lower()
+                if pname in SENSITIVE_PARAM_HINTS:
+                    perspectives.add("injection")
+                if pname in ACCESS_CONTROL_PARAM_HINTS:
+                    perspectives.add("access_control")
+                if pname in REDIRECT_SSRF_PARAM_HINTS:
+                    perspectives.add("redirect_ssrf")
+                if pname in CRITICAL_AUTH_PARAM_HINTS and any(
+                    h in p.endpoint_key.lower() for h in CRITICAL_PATH_HINTS
+                ):
+                    perspectives.add("privilege_boundary")
+
             states = sorted({f.confidence_state.value for _, f in findings})
             clusters.append(
                 CorrelationCluster(
@@ -64,6 +118,11 @@ class IntelligenceCorrelator:
                     finding_keys=[k for k, _ in findings],
                     confidence_states=states,
                     signals=signals,
+                    severity_breakdown=sev_breakdown,
+                    highest_severity=highest_sev,
+                    surface_perspectives=sorted(perspectives),
+                    verified_finding_count=verified_count,
+                    unverified_finding_count=unverified_count,
                 )
             )
 

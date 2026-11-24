@@ -126,6 +126,9 @@ class UniversalDataBus:
         self.findings: dict[str, FindingEntity] = {}
         self.tool_runs_by_asset: dict[str, set[str]] = {}
         self.capability_runs_by_asset: dict[str, set[str]] = {}
+        self.risk_class_runs_by_asset: dict[str, set[str]] = {}
+        self.endpoint_capabilities: dict[str, set[str]] = {}
+        self.endpoint_risk_classes: dict[str, set[str]] = {}
 
     def record_evidence(self, raw_text: str, content_type: str, provenance: Provenance) -> EvidenceRecord:
         digest = hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()
@@ -330,10 +333,48 @@ class UniversalDataBus:
             }
         return diff
 
-    def record_capability_run(self, host: str, capability: str) -> None:
+    CAPABILITY_RISK_CLASS_MAP: dict[str, str] = {
+        "http_probe": "recon",
+        "port_scan_connect": "recon",
+        "historical_url_mining": "recon",
+        "misconfig_header_audit": "misconfig_low_med",
+        "auth_access_audit": "auth_access",
+        "xss_targeted_validation": "injection",
+    }
+
+    def record_capability_run(self, host: str, capability: str, risk_class: str | None = None) -> None:
         with self._lock:
             h = host.lower().rstrip(".")
             self.capability_runs_by_asset.setdefault(h, set()).add(capability)
+            rc = risk_class or self.CAPABILITY_RISK_CLASS_MAP.get(capability)
+            if rc:
+                self.risk_class_runs_by_asset.setdefault(h, set()).add(rc)
+
+    def record_risk_class_run(self, host: str, risk_class: str) -> None:
+        with self._lock:
+            h = host.lower().rstrip(".")
+            self.risk_class_runs_by_asset.setdefault(h, set()).add(risk_class)
+
+    def record_endpoint_coverage(
+        self,
+        endpoint_key: str,
+        capability: str | None = None,
+        risk_class: str | None = None,
+    ) -> None:
+        with self._lock:
+            if capability:
+                self.endpoint_capabilities.setdefault(endpoint_key, set()).add(capability)
+            rc = risk_class or (self.CAPABILITY_RISK_CLASS_MAP.get(capability) if capability else None)
+            if rc:
+                self.endpoint_risk_classes.setdefault(endpoint_key, set()).add(rc)
+
+            parts = endpoint_key.split(":", 4)
+            if len(parts) >= 2 and parts[0] == "endpoint":
+                host = parts[1].lower().rstrip(".")
+                if capability:
+                    self.capability_runs_by_asset.setdefault(host, set()).add(capability)
+                if rc:
+                    self.risk_class_runs_by_asset.setdefault(host, set()).add(rc)
 
     def coverage_matrix(self, expected_tools: tuple[str, ...] = ("httpx", "naabu", "gau", "dalfox")) -> dict[str, dict[str, bool]]:
         """Menunjukkan cakupan tool yang sudah dieksekusi per host aset."""
@@ -352,8 +393,14 @@ class UniversalDataBus:
             "historical_url_mining",
             "xss_targeted_validation",
         ),
+        expected_risk_classes: tuple[str, ...] = (
+            "recon",
+            "misconfig_low_med",
+            "auth_access",
+            "injection",
+        ),
     ) -> dict[str, dict[str, Any]]:
-        """Menyajikan cakupan tool sekaligus capability per host aset beserta persentase cakupan."""
+        """Menyajikan cakupan tool, capability, risk class, dan endpoint per host aset."""
         with self._lock:
             result: dict[str, dict[str, Any]] = {}
             for asset in self.assets.values():
@@ -362,9 +409,49 @@ class UniversalDataBus:
                 cap_map = {cap: (cap in ran_caps) for cap in expected_capabilities}
                 covered_count = sum(1 for v in cap_map.values() if v)
                 ratio = round(covered_count / len(expected_capabilities), 2) if expected_capabilities else 0.0
+
+                ran_rcs = set(self.risk_class_runs_by_asset.get(asset.host, set()))
+                for cap in ran_caps:
+                    mapped = self.CAPABILITY_RISK_CLASS_MAP.get(cap)
+                    if mapped:
+                        ran_rcs.add(mapped)
+                rc_map = {rc: (rc in ran_rcs) for rc in expected_risk_classes}
+                rc_covered = sum(1 for v in rc_map.values() if v)
+                rc_ratio = round(rc_covered / len(expected_risk_classes), 2) if expected_risk_classes else 0.0
+
+                ep_matrix: dict[str, dict[str, Any]] = {}
+                host_eps = [e for e in self.endpoints.values() if e.host == asset.host]
+                for ep in sorted(host_eps, key=lambda e: e.canonical_dedup_key):
+                    ep_key = ep.canonical_dedup_key
+                    ep_caps = sorted(self.endpoint_capabilities.get(ep_key, set()))
+                    ep_rcs = set(self.endpoint_risk_classes.get(ep_key, set()))
+                    for cap in ep_caps:
+                        mapped = self.CAPABILITY_RISK_CLASS_MAP.get(cap)
+                        if mapped:
+                            ep_rcs.add(mapped)
+                    ep_rc_map = {rc: (rc in ep_rcs) for rc in expected_risk_classes}
+                    ep_cov = sum(1 for v in ep_rc_map.values() if v)
+                    ep_ratio = round(ep_cov / len(expected_risk_classes), 2) if expected_risk_classes else 0.0
+                    ep_params = sorted(
+                        p.name for p in self.parameters.values() if p.endpoint_key == ep_key
+                    )
+                    ep_matrix[ep_key] = {
+                        "path": ep.path,
+                        "method": getattr(ep, "method", "GET"),
+                        "parameters": ep_params,
+                        "capabilities": ep_caps,
+                        "risk_classes": ep_rc_map,
+                        "coverage_ratio": ep_ratio,
+                        "uncovered_risk_classes": [rc for rc, ok in ep_rc_map.items() if not ok],
+                    }
+
                 result[asset.host] = {
                     "tools": ran_tools,
                     "capabilities": cap_map,
                     "capability_coverage_ratio": ratio,
+                    "risk_classes": rc_map,
+                    "risk_class_coverage_ratio": rc_ratio,
+                    "uncovered_risk_classes": [rc for rc, ok in rc_map.items() if not ok],
+                    "endpoints": ep_matrix,
                 }
             return result
