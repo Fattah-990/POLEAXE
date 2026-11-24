@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from apps.api.app.databus.bus import ConfidenceState, UniversalDataBus
-from apps.api.app.hunt.engine import (
+from ..databus.bus import ConfidenceState, UniversalDataBus
+from ..hunt.engine import (
     ACCESS_CONTROL_PARAM_HINTS,
     CRITICAL_AUTH_PARAM_HINTS,
     CRITICAL_PATH_HINTS,

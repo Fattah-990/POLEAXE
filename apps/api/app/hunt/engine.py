@@ -4,10 +4,10 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from apps.api.app.databus.bus import UniversalDataBus
-from apps.api.app.plugins.registry import PluginRegistry
-from apps.api.app.policy.engine import PolicyEngine, ProjectSecurityPolicy
-from apps.api.app.scope.importer import ScopeSnapshot
+from ..databus.bus import UniversalDataBus
+from ..plugins.registry import PluginRegistry
+from ..policy.engine import PolicyEngine, ProjectSecurityPolicy
+from ..scope.importer import ScopeSnapshot
 from packages.scope_engine.engine import ScopeBlockedError
 
 

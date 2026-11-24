@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.v1.routes import router as v1_router
+from app.api.v1.v104_routes import router as v104_router
 from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine
 from app.core.security import hash_password
@@ -92,3 +93,4 @@ def health():
 
 
 app.include_router(v1_router, prefix=settings.API_V1_PREFIX)
+app.include_router(v104_router, prefix=settings.API_V1_PREFIX)

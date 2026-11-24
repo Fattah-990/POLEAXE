@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
-from apps.api.app.plugins.registry import CapabilitySpec, PluginRecord, PluginStageStatus, RiskClass
+from ..plugins.registry import CapabilitySpec, PluginRecord, PluginStageStatus, RiskClass
 
 
 class EngagementMode(str, Enum):
