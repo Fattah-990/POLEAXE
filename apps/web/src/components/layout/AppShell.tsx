@@ -7,6 +7,7 @@ import {
   Archive,
   ChevronLeft,
   ChevronRight,
+  Crosshair,
   Database,
   FileText,
   FlaskConical,
@@ -29,6 +30,7 @@ const NAV_ITEMS = [
   { href: "/projects", label: "Projects & Scope", icon: FolderKanban },
   { href: "/recon", label: "Reconnaissance", icon: Radar },
   { href: "/scanning", label: "Scanning & Enum", icon: ScanSearch },
+  { href: "/hunt", label: "Hunt & Intelligence", icon: Crosshair },
   { href: "/findings", label: "Findings", icon: ShieldAlert },
   { href: "/validation", label: "Validation Lab", icon: FlaskConical },
   { href: "/repositories", label: "Repository Center", icon: Database },
@@ -64,30 +66,33 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const currentNav = NAV_ITEMS.find((n) => (n.href === "/" ? pathname === "/" : pathname.startsWith(n.href)));
 
   return (
-    <div className="min-h-screen flex bg-px-bg text-px-text">
-      {/* Desktop Sidebar */}
+    <div className="h-screen overflow-hidden flex bg-px-bg text-px-text">
       <aside
-        className={`hidden lg:flex flex-col bg-px-surface border-r border-px-border transition-all duration-200 ${
-          collapsed ? "w-[74px]" : "w-[252px]"
+        className={`hidden lg:flex flex-col shrink-0 bg-px-sidebarBg text-px-sidebarText border-r border-px-sidebarBorder transition-all duration-200 ${
+          collapsed ? "w-[74px]" : "w-[256px]"
         }`}
       >
-        <div className="h-16 flex items-center justify-between px-3.5 border-b border-px-border">
+        <div className="h-16 shrink-0 flex items-center justify-between px-3.5 border-b border-px-sidebarBorder">
           <Link href="/" className="flex items-center gap-2.5 overflow-hidden">
             <img
               src="/brand/logo.svg"
               alt="POLEAXE Logo"
-              className="w-9 h-9 object-contain shrink-0 drop-shadow"
+              className="w-8 h-8 object-contain shrink-0 drop-shadow"
             />
             {!collapsed && (
-              <div>
-                <div className="font-bold tracking-wider text-sm text-px-text">POLEAXE</div>
-                <div className="text-[10px] text-px-brand uppercase tracking-widest font-semibold">Security Workbench</div>
+              <div className="min-w-0">
+                <div className="font-display font-bold tracking-[0.16em] text-sm text-px-sidebarText leading-tight">
+                  POLEAXE
+                </div>
+                <div className="font-mono text-[10px] text-px-sidebarMuted tracking-wider truncate">
+                  Find. Analyze. Fix.
+                </div>
               </div>
             )}
           </Link>
           <button
             onClick={() => setCollapsed(!collapsed)}
-            className="p-1.5 rounded-md text-px-muted hover:text-px-text hover:bg-px-elevated"
+            className="p-1.5 rounded-md text-px-sidebarMuted hover:text-px-sidebarText hover:bg-px-sidebarSurface transition"
             aria-label="Toggle sidebar"
           >
             {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
@@ -103,38 +108,43 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 key={item.href}
                 href={item.href}
                 title={collapsed ? item.label : undefined}
-                className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition ${
+                className={`relative flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition ${
                   active
-                    ? "bg-px-accent/15 text-px-accent border border-px-accent/30"
-                    : "text-px-muted hover:text-px-text hover:bg-px-elevated border border-transparent"
+                    ? "bg-px-sidebarActiveBg text-px-sidebarActiveText shadow-sm font-semibold"
+                    : "text-px-sidebarMuted hover:text-px-sidebarText hover:bg-px-sidebarSurface"
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
+                {active && (
+                  <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r-full bg-px-accent" />
+                )}
+                <Icon className={`w-4 h-4 shrink-0 ${active ? "text-px-accent" : ""}`} />
                 {!collapsed && <span className="truncate">{item.label}</span>}
               </Link>
             );
           })}
         </nav>
 
-        <div className="p-3 border-t border-px-border">
-          <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-px-elevated/60">
+        <div className="p-3 shrink-0 border-t border-px-sidebarBorder">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-px-sidebarSurface/80 border border-px-sidebarBorder/80">
             <div className="min-w-0">
               {!collapsed && (
                 <>
-                  <div className="text-xs font-medium text-px-text truncate flex items-center gap-1.5">
-                    <span>{user?.full_name || "Operator"}</span>
+                  <div className="text-xs font-semibold text-px-sidebarText truncate flex items-center gap-1.5">
+                    <span className="truncate">{user?.full_name || "Operator"}</span>
                     {user?.mfa_enabled && (
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-px-success/15 text-px-success font-mono">MFA</span>
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-400/15 text-emerald-300 font-mono">
+                        MFA
+                      </span>
                     )}
                   </div>
-                  <div className="text-[11px] text-px-muted truncate">{user?.email || "..."}</div>
+                  <div className="text-[11px] text-px-sidebarMuted truncate">{user?.email || "..."}</div>
                 </>
               )}
             </div>
             <button
               onClick={handleLogout}
               title="Sign Out"
-              className="p-1.5 rounded-md text-px-muted hover:text-px-danger hover:bg-px-danger/10"
+              className="p-1.5 rounded-md text-px-sidebarMuted hover:text-red-400 hover:bg-red-500/10 transition shrink-0"
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -142,16 +152,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </aside>
 
-      {/* Mobile Drawer */}
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="fixed inset-0 bg-black/60" onClick={() => setMobileOpen(false)} />
-          <div className="relative w-64 bg-px-surface border-r border-px-border flex flex-col z-10">
-            <div className="h-16 flex items-center justify-between px-4 border-b border-px-border">
-              <div className="flex items-center gap-2 font-bold text-px-text">
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs" onClick={() => setMobileOpen(false)} />
+          <div className="relative w-64 bg-px-sidebarBg text-px-sidebarText border-r border-px-sidebarBorder flex flex-col z-10">
+            <div className="h-16 flex items-center justify-between px-4 border-b border-px-sidebarBorder">
+              <div className="flex items-center gap-2.5 font-display font-bold tracking-wider text-px-sidebarText">
                 <img src="/brand/logo.svg" alt="POLEAXE" className="w-7 h-7 object-contain" /> POLEAXE
               </div>
-              <button onClick={() => setMobileOpen(false)} className="text-px-muted">
+              <button onClick={() => setMobileOpen(false)} className="text-px-sidebarMuted hover:text-white">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -164,11 +173,13 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                     key={item.href}
                     href={item.href}
                     onClick={() => setMobileOpen(false)}
-                    className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium ${
-                      active ? "bg-px-accent/15 text-px-accent" : "text-px-muted hover:text-px-text hover:bg-px-elevated"
+                    className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition ${
+                      active
+                        ? "bg-px-sidebarActiveBg text-px-sidebarActiveText font-semibold"
+                        : "text-px-sidebarMuted hover:text-px-sidebarText hover:bg-px-sidebarSurface"
                     }`}
                   >
-                    <Icon className="w-4 h-4" />
+                    <Icon className={`w-4 h-4 ${active ? "text-px-accent" : ""}`} />
                     {item.label}
                   </Link>
                 );
@@ -178,17 +189,16 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 bg-px-surface/90 backdrop-blur border-b border-px-border px-4 lg:px-6 flex items-center justify-between sticky top-0 z-30">
+      <div className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden">
+        <header className="h-16 shrink-0 bg-px-surface/95 backdrop-blur border-b border-px-border px-4 lg:px-6 flex items-center justify-between z-30">
           <div className="flex items-center gap-3">
             <button onClick={() => setMobileOpen(true)} className="lg:hidden p-2 rounded-lg hover:bg-px-elevated">
               <Menu className="w-5 h-5" />
             </button>
             <div className="text-sm text-px-muted flex items-center gap-2">
-              <span className="font-mono text-xs text-px-brand font-bold">POLEAXE</span>
-              <span>/</span>
-              <span className="text-px-text font-semibold">{currentNav?.label || "Workbench"}</span>
+              <span className="font-mono text-xs text-px-accent font-bold tracking-wider">POLEAXE</span>
+              <span className="text-px-border">/</span>
+              <span className="font-display text-px-text font-semibold">{currentNav?.label || "Workbench"}</span>
             </div>
           </div>
 
@@ -207,7 +217,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">{children}</main>
+        <main className="flex-1 overflow-y-auto p-4 lg:p-6">
+          <div className="max-w-[1600px] w-full mx-auto">{children}</div>
+        </main>
       </div>
     </div>
   );

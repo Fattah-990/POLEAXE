@@ -1,18 +1,15 @@
 import type { Metadata } from "next";
-import { Inter, JetBrains_Mono } from "next/font/google";
+import SplashScreen from "@/components/ui/SplashScreen";
 import "./globals.css";
 
-const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
-const mono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-mono" });
-
 export const metadata: Metadata = {
-  title: "POLEAXE — Unified Offensive Security Workbench",
+  title: "POLEAXE",
   description:
-    "Project-centric web workbench for authorized penetration testing, scope enforcement, controlled execution, evidence management, and reporting.",
+    "Unified offensive security workbench for authorized penetration testing, scope enforcement, controlled execution, hunt intelligence, evidence management, and reporting.",
   icons: {
     icon: [
       { url: "/favicon.ico", sizes: "any" },
-      { url: "/brand/favicon-32x32.png", type: "image/png", sizes: "32x32" },
+      { url: "/brand/logo.svg", type: "image/svg+xml" },
     ],
     apple: "/brand/apple-touch-icon.png",
   },
@@ -22,11 +19,19 @@ const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem('poleaxe-t
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" data-theme="dark" suppressHydrationWarning className={`${inter.variable} ${mono.variable}`}>
+    <html
+      lang="en"
+      data-theme="dark"
+      suppressHydrationWarning
+      className="font-inter font-mono font-display"
+    >
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
-      <body className="font-sans antialiased bg-px-bg text-px-text min-h-screen">{children}</body>
+      <body className="font-sans antialiased bg-px-bg text-px-text min-h-screen">
+        <SplashScreen />
+        {children}
+      </body>
     </html>
   );
 }
