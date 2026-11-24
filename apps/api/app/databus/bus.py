@@ -125,6 +125,7 @@ class UniversalDataBus:
         self.parameters: dict[str, ParameterEntity] = {}
         self.findings: dict[str, FindingEntity] = {}
         self.tool_runs_by_asset: dict[str, set[str]] = {}
+        self.capability_runs_by_asset: dict[str, set[str]] = {}
 
     def record_evidence(self, raw_text: str, content_type: str, provenance: Provenance) -> EvidenceRecord:
         digest = hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()
@@ -329,6 +330,11 @@ class UniversalDataBus:
             }
         return diff
 
+    def record_capability_run(self, host: str, capability: str) -> None:
+        with self._lock:
+            h = host.lower().rstrip(".")
+            self.capability_runs_by_asset.setdefault(h, set()).add(capability)
+
     def coverage_matrix(self, expected_tools: tuple[str, ...] = ("httpx", "naabu", "gau", "dalfox")) -> dict[str, dict[str, bool]]:
         """Menunjukkan cakupan tool yang sudah dieksekusi per host aset."""
         with self._lock:
@@ -337,3 +343,28 @@ class UniversalDataBus:
                 ran = self.tool_runs_by_asset.get(asset.host, set())
                 matrix[asset.host] = {tool: (tool in ran) for tool in expected_tools}
             return matrix
+
+    def extended_coverage_matrix(
+        self,
+        expected_capabilities: tuple[str, ...] = (
+            "http_probe",
+            "port_scan_connect",
+            "historical_url_mining",
+            "xss_targeted_validation",
+        ),
+    ) -> dict[str, dict[str, Any]]:
+        """Menyajikan cakupan tool sekaligus capability per host aset beserta persentase cakupan."""
+        with self._lock:
+            result: dict[str, dict[str, Any]] = {}
+            for asset in self.assets.values():
+                ran_tools = sorted(self.tool_runs_by_asset.get(asset.host, set()))
+                ran_caps = self.capability_runs_by_asset.get(asset.host, set())
+                cap_map = {cap: (cap in ran_caps) for cap in expected_capabilities}
+                covered_count = sum(1 for v in cap_map.values() if v)
+                ratio = round(covered_count / len(expected_capabilities), 2) if expected_capabilities else 0.0
+                result[asset.host] = {
+                    "tools": ran_tools,
+                    "capabilities": cap_map,
+                    "capability_coverage_ratio": ratio,
+                }
+            return result
