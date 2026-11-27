@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "$0")"
+POLEAXE_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+VERSION="$(git -C "$POLEAXE_DIR" describe --tags --abbrev=0 2>/dev/null || echo 'v1.0.5')"
+
+R=$'\033[1;31m'
+W=$'\033[1;37m'
+C=$'\033[0;36m'
+G=$'\033[0;32m'
+N=$'\033[0m'
+
+print_banner() {
+  local hdr l1 l2 l3
+  hdr="$(printf '      =[ POLEAXE %-37s]=' "$VERSION")"
+  l1="$(printf '+ -- --=[ %-12s : %-29s ]' '10 scanners' 'subfinder..sqlmap')"
+  l2="$(printf '+ -- --=[ %-12s : %-29s ]' 'stack' '6 hardened containers')"
+  l3="$(printf '+ -- --=[ %-12s : %-29s ]' 'guardrails' 'fail-closed scope & RoE')"
+
+  echo ""
+  printf "${R}%-33s${N}\n"         '     *'
+  printf "${R}%-33s${N}\n"         '    +##'
+  printf "${R}%-33s${N}\n"         '   ++##'
+  printf "${R}%-33s${N}\n"         '  +++###'
+  printf "${R}%-33s${N}\n"         ' ++++####'
+  printf "${R}%-33s${N}\n"         ' ++++#####        *'
+  printf "${R}%-33s${N}\n"         '+++++######      **+++'
+  printf "${R}%-33s${W}%s${N}\n"   '+++++#####       ##**+++'      ' ____     ___    _       _____      _     __  __  _____ '
+  printf "${R}%-33s${W}%s${N}\n"   '  +++###        *##***+++'     '|  _ \   / _ \  | |     | ____|    / \    \ \/ / | ____|'
+  printf "${R}%-33s${W}%s${N}\n"   '  +++###      **###****+++'    '| |_) | | | | | | |     |  _|     / _ \    \  /  |  _|  '
+  printf "${R}%-33s${W}%s${N}\n"   '  +++###    **#####****++++'   '|  __/  | |_| | | |___  | |___   / ___ \   /  \  | |___ '
+  printf "${R}%-33s${W}%s${N}\n"   '  +++###***#####*#******++++'  '|_|      \___/  |_____| |_____| /_/   \_\ /_/\_\ |_____|'
+  printf "${R}%-33s${N}\n"         '  +++##**#######********++++*'
+  printf "${R}%-33s${W}%s${N}\n"   '  +**##******************+++*' "$hdr"
+  printf "${R}%-33s${C}%s${N}\n"   '  ***##****####**********+++*' "$l1"
+  printf "${R}%-33s${C}%s${N}\n"   '  ***###*########********+++'  "$l2"
+  printf "${R}%-33s${C}%s${N}\n"   '  ***###   **######*****+++*'  "$l3"
+  printf "${R}%-33s${N}\n"         '  ***###      #####********'
+  printf "${R}%-33s${N}\n"         '  ***###       ####*******'
+  printf "${R}%-33s${N}\n"         '  ***###        ###******'
+  printf "${R}%-33s${N}\n"         '  ***###         ##****'
+  printf "${R}%-33s${N}\n"         '  ***###          #**'
+  printf "${R}%-33s${N}\n"         '  ***###'
+  printf "${R}%-33s${N}\n"         '  ***###'
+  printf "${R}%-33s${N}\n"         '  ***###'
+  printf "${R}%-33s${N}\n"         '  ***###'
+  printf "${R}%-33s${N}\n"         '  ***###'
+  echo ""
+}
+
+cd "$POLEAXE_DIR"
+CMD="${1:-help}"
+
+case "$CMD" in
+  start|up)
+    print_banner
+    printf "${C}[INF]${N} Starting POLEAXE stack...\n"
+    sudo docker-compose up -d
+    printf "${G}[OK]${N}  UI active at ${W}http://localhost${N}\n"
+    ;;
+  stop|down)
+    print_banner
+    printf "${C}[INF]${N} Stopping POLEAXE stack...\n"
+    sudo docker-compose stop
+    printf "${G}[OK]${N}  All containers stopped cleanly.\n"
+    ;;
+  restart)
+    print_banner
+    printf "${C}[INF]${N} Restarting POLEAXE stack...\n"
+    sudo docker-compose restart
+    ;;
+  status|ps)
+    print_banner
+    sudo docker-compose ps
+    ;;
+  logs)
+    print_banner
+    shift || true
+    sudo docker-compose logs -f --tail=50 "$@"
+    ;;
+  test)
+    print_banner
+    printf "${C}[INF]${N} Running POLEAXE test suite...\n"
+    sudo docker-compose exec -T api pytest /app/apps/api/tests -q
+    ;;
+  version|-v|--version)
+    print_banner
+    ;;
+  *)
+    print_banner
+    printf "${W}Usage:${N} poleaxe <command>\n\n"
+    printf "  ${C}start${N}    Start all POLEAXE containers\n"
+    printf "  ${C}stop${N}     Stop all containers cleanly\n"
+    printf "  ${C}restart${N}  Restart stack services\n"
+    printf "  ${C}status${N}   Show container health status\n"
+    printf "  ${C}logs${N}     Tail service logs (e.g. poleaxe logs worker)\n"
+    printf "  ${C}test${N}     Run full pytest verification suite\n"
+    printf "  ${C}version${N}  Display POLEAXE banner & active release tag\n\n"
+    ;;
+esac
