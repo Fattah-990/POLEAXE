@@ -3,7 +3,12 @@ import json
 import os
 from typing import Any, Dict, List
 from packages.scope_engine.engine import ScopeEngine
-from packages.tool_adapters.base import ExecutionResult, NormalizedAsset, ToolAdapter
+from packages.tool_adapters.base import (
+    ExecutionResult,
+    NormalizedAsset,
+    ToolAdapter,
+    parse_custom_headers,
+)
 
 
 class KatanaAdapter(ToolAdapter):
@@ -11,10 +16,10 @@ class KatanaAdapter(ToolAdapter):
     name = "Katana"
     category = "reconnaissance"
     binary_name = "katana"
-    adapter_version = "1.0.0"
+    adapter_version = "1.0.5"
     risk_class = "medium"
     requires_explicit_approval = False
-    description = "Next-generation crawling and spidering framework with strict depth, scope, and rate guardrails."
+    description = "Next-generation crawling and spidering framework with strict depth, scope, RoE header, and rate guardrails."
     official_source = "https://github.com/projectdiscovery/katana"
     license = "MIT"
     default_preset = "light-crawl"
@@ -48,6 +53,7 @@ class KatanaAdapter(ToolAdapter):
                 {"name": "rate_limit", "label": "Rate Limit (req/sec)", "type": "number", "min": 1, "max": 50, "default": 10},
                 {"name": "concurrency", "label": "Concurrency", "type": "number", "min": 1, "max": 15, "default": 5},
                 {"name": "js_crawl", "label": "Parse JavaScript Endpoints", "type": "boolean", "default": True},
+                {"name": "custom_headers", "label": "Custom RoE Headers (Optional, e.g. X-Bug-Bounty: handle;; User-Agent: ...)", "type": "text", "default": ""},
             ]
         }
 
@@ -64,6 +70,7 @@ class KatanaAdapter(ToolAdapter):
         rate_limit = int(config.get("rate_limit", preset["rate_limit"]))
         concurrency = int(config.get("concurrency", preset["concurrency"]))
         js_crawl = bool(config.get("js_crawl", preset["js_crawl"]))
+        custom_headers = parse_custom_headers(config.get("custom_headers", ""))
 
         if not (1 <= depth <= 4):
             raise ValueError("depth must be between 1 and 4")
@@ -77,6 +84,7 @@ class KatanaAdapter(ToolAdapter):
             "rate_limit": rate_limit,
             "concurrency": concurrency,
             "js_crawl": js_crawl,
+            "custom_headers": custom_headers,
             "timeout_seconds": preset["timeout_seconds"],
         }
 
@@ -96,10 +104,12 @@ class KatanaAdapter(ToolAdapter):
             "-c", str(validated_config["concurrency"]),
             "-jsonl",
             "-silent",
-            "-fs", "fqdn",  # Enforce in-scope FQDN field scope
+            "-fs", "fqdn",
         ]
         if validated_config.get("js_crawl"):
             argv.append("-jc")
+        for hdr in validated_config.get("custom_headers", []):
+            argv.extend(["-H", hdr])
         return argv
 
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:

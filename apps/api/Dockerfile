@@ -16,6 +16,8 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY packages /app/packages
 COPY apps/api /app/apps/api
+COPY apps/egress /app/apps/egress
+COPY apps/worker /app/apps/worker
 
 RUN mkdir -p /data/storage /data/repositories /tmp/poleaxe_jobs \
     && chown -R poleaxe:poleaxe /app /data /tmp/poleaxe_jobs

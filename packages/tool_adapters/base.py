@@ -42,6 +42,48 @@ def redact_sensitive(text: str) -> str:
     return redacted
 
 
+
+HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
+
+
+def parse_custom_headers(raw_headers: Any) -> List[str]:
+    """Validate and normalize optional RoE custom HTTP headers (anti-CRLF injection)."""
+    if not raw_headers:
+        return []
+    items: List[str] = []
+    if isinstance(raw_headers, dict):
+        for k, v in raw_headers.items():
+            items.append(f"{k}: {v}")
+    elif isinstance(raw_headers, list):
+        items.extend(str(x) for x in raw_headers)
+    elif isinstance(raw_headers, str):
+        for line in raw_headers.splitlines():
+            for part in line.split(";;"):
+                if part.strip():
+                    items.append(part.strip())
+    else:
+        raise ValueError("custom_headers must be a string, list, or object.")
+
+    cleaned: List[str] = []
+    for item in items:
+        if "\r" in item or "\n" in item or "\x00" in item:
+            raise ValueError("custom_headers must not contain CR/LF/NUL characters.")
+        if ":" not in item:
+            raise ValueError(f"Invalid header format (expected 'Name: Value'): {item}")
+        name, value = item.split(":", 1)
+        name = name.strip()
+        value = value.strip()
+        if not HEADER_NAME_RE.match(name):
+            raise ValueError(f"Invalid HTTP header name: {name}")
+        if len(value) > 2048:
+            raise ValueError(f"Header value too long for {name}")
+        cleaned.append(f"{name}: {value}")
+
+    if len(cleaned) > 10:
+        raise ValueError("Maximum 10 custom headers allowed per job.")
+    return cleaned
+
+
 @dataclass
 class NormalizedAsset:
     asset_type: str  # domain, subdomain, url, ip, endpoint

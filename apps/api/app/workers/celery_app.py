@@ -6,6 +6,7 @@ celery_app = Celery(
     "poleaxe_worker",
     broker=settings.REDIS_URL,
     backend=settings.REDIS_URL,
+    include=["app.workers.tasks"],
 )
 
 celery_app.conf.update(
@@ -16,4 +17,5 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_track_started=True,
     timezone="UTC",
+    broker_connection_retry_on_startup=True,
 )

@@ -9,11 +9,11 @@ from packages.tool_adapters.base import (
     ExecutionResult,
     NormalizedFinding,
     ToolAdapter,
+    parse_custom_headers,
 )
 
 ALLOWED_SEVERITIES = {"info", "low", "medium", "high", "critical"}
 ALLOWED_TAGS_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
-# Block intrusive/DoS/code-execution/credential/exploit template tags by default (F-09)
 BLOCKED_TAGS = {
     "dos",
     "fuzz",
@@ -33,10 +33,10 @@ class NucleiAdapter(ToolAdapter):
     name = "Nuclei"
     category = "scanning"
     binary_name = "nuclei"
-    adapter_version = "1.0.2"
+    adapter_version = "1.0.5"
     risk_class = "medium"
     requires_explicit_approval = False
-    description = "Curated template-based vulnerability scanner with pinned templates, Interactsh disabled (-ni), redirect blocking (-dr), and strict tag exclusions."
+    description = "Curated template-based vulnerability scanner with pinned templates, RoE headers, Interactsh disabled (-ni), redirect blocking (-dr), and strict tag exclusions."
     official_source = "https://github.com/projectdiscovery/nuclei"
     license = "MIT"
     default_preset = "safe-web-check"
@@ -82,6 +82,7 @@ class NucleiAdapter(ToolAdapter):
                 {"name": "rate_limit", "label": "Rate Limit (req/sec)", "type": "number", "min": 1, "max": 50, "default": 10},
                 {"name": "concurrency", "label": "Concurrency", "type": "number", "min": 1, "max": 20, "default": 5},
                 {"name": "template_path", "label": "Custom Curated Template Path (Optional)", "type": "repo_file", "repo": "nuclei-templates", "default": ""},
+                {"name": "custom_headers", "label": "Custom RoE Headers (Optional, e.g. X-Bug-Bounty: handle;; Cookie: ...)", "type": "text", "default": ""},
             ]
         }
 
@@ -134,12 +135,15 @@ class NucleiAdapter(ToolAdapter):
         if template_path:
             self._resolve_pinned_template_path(template_path)
 
+        custom_headers = parse_custom_headers(config.get("custom_headers", ""))
+
         return {
             "severities": severities,
             "tags": tags,
             "rate_limit": rate_limit,
             "concurrency": concurrency,
             "template_path": template_path,
+            "custom_headers": custom_headers,
             "timeout_seconds": preset["timeout_seconds"],
         }
 
@@ -156,20 +160,22 @@ class NucleiAdapter(ToolAdapter):
         argv = [
             self.binary_name,
             "-l", targets_file,
-            "-t", pinned_tpl,                             # Always pin to curated templates dir (F-04)
-            "-ni",                                        # Disable Interactsh / OOB exfiltration (F-04)
-            "-dr",                                        # Disable redirects to prevent out-of-scope SSRF (F-04)
+            "-t", pinned_tpl,
+            "-ni",
+            "-dr",
             "-jsonl",
             "-silent",
             "-nc",
             "-rl", str(validated_config["rate_limit"]),
             "-c", str(validated_config["concurrency"]),
             "-severity", ",".join(validated_config["severities"]),
-            "-etags", ",".join(sorted(BLOCKED_TAGS)),     # Always exclude dangerous templates (F-09)
+            "-etags", ",".join(sorted(BLOCKED_TAGS)),
             "-disable-update-check",
         ]
         if validated_config.get("tags"):
             argv.extend(["-tags", ",".join(validated_config["tags"])])
+        for hdr in validated_config.get("custom_headers", []):
+            argv.extend(["-H", hdr])
         return argv
 
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:

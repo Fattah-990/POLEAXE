@@ -32,7 +32,7 @@ def execute_controlled_replay(
     check = scope_engine.assert_allowed(url)
 
     clean_headers = {str(k): str(v) for k, v in (headers or {}).items()}
-    clean_headers.setdefault("User-Agent", "POLEAXE-ValidationLab/1.0.2 (Authorized-Assessment)")
+    clean_headers.setdefault("User-Agent", "POLEAXE-ValidationLab/1.0.5 (Authorized-Assessment)")
 
     chunks = bytearray()
     truncated = False

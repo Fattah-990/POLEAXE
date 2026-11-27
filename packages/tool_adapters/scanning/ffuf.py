@@ -1,9 +1,15 @@
 from __future__ import annotations
 import json
 import os
+from pathlib import Path
 from typing import Any, Dict, List
 from packages.scope_engine.engine import ScopeEngine
-from packages.tool_adapters.base import ExecutionResult, NormalizedAsset, ToolAdapter
+from packages.tool_adapters.base import (
+    ExecutionResult,
+    NormalizedAsset,
+    ToolAdapter,
+    parse_custom_headers,
+)
 
 
 class FfufAdapter(ToolAdapter):
@@ -11,10 +17,10 @@ class FfufAdapter(ToolAdapter):
     name = "FFUF"
     category = "scanning"
     binary_name = "ffuf"
-    adapter_version = "1.0.2"
+    adapter_version = "1.0.5"
     risk_class = "medium"
     requires_explicit_approval = False
-    description = "Fast web content and directory discovery paired with curated SecLists wordlists and strict rate limits."
+    description = "Fast web content and directory discovery paired with curated SecLists wordlists, RoE headers, and strict rate limits."
     official_source = "https://github.com/ffuf/ffuf"
     license = "MIT"
     default_preset = "common-safe"
@@ -45,6 +51,7 @@ class FfufAdapter(ToolAdapter):
                 {"name": "rate_limit", "label": "Rate Limit (req/sec)", "type": "number", "min": 1, "max": 40, "default": 15},
                 {"name": "threads", "label": "Threads", "type": "number", "min": 1, "max": 10, "default": 5},
                 {"name": "match_codes", "label": "Match HTTP Status Codes", "type": "text", "default": "200,204,301,302,307,401,403"},
+                {"name": "custom_headers", "label": "Custom RoE Headers (Optional, e.g. X-Bug-Bounty: handle;; Cookie: ...)", "type": "text", "default": ""},
             ]
         }
 
@@ -76,11 +83,14 @@ class FfufAdapter(ToolAdapter):
             if not code.isdigit() or not (100 <= int(code) <= 599):
                 raise ValueError(f"Invalid HTTP status code: {code}")
 
+        custom_headers = parse_custom_headers(config.get("custom_headers", ""))
+
         return {
             "wordlist": wordlist,
             "rate_limit": rate_limit,
             "threads": threads,
             "match_codes": match_codes,
+            "custom_headers": custom_headers,
             "timeout_seconds": preset["timeout_seconds"],
         }
 
@@ -89,7 +99,6 @@ class FfufAdapter(ToolAdapter):
         base_url = targets[0] if "://" in targets[0] else f"https://{targets[0]}"
         fuzz_url = base_url if "FUZZ" in base_url else base_url.rstrip("/") + "/FUZZ"
 
-        from pathlib import Path
         seclists_root = (Path(os.environ.get("REPOSITORIES_DIR", "/data/repositories")).resolve() / "SecLists").resolve()
         wl_resolved = (seclists_root / validated_config["wordlist"]).resolve()
         if not wl_resolved.is_relative_to(seclists_root):
@@ -97,7 +106,7 @@ class FfufAdapter(ToolAdapter):
         wl_path = str(wl_resolved)
         out_file = os.path.join(work_dir, "ffuf_out.json")
 
-        return [
+        argv = [
             self.binary_name,
             "-u", fuzz_url,
             "-w", wl_path,
@@ -110,6 +119,9 @@ class FfufAdapter(ToolAdapter):
             "-of", "json",
             "-s",
         ]
+        for hdr in validated_config.get("custom_headers", []):
+            argv.extend(["-H", hdr])
+        return argv
 
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:
         assets: List[NormalizedAsset] = []

@@ -3,10 +3,14 @@ from typing import Dict, List
 from .base import ToolAdapter
 from .reconnaissance.subfinder import SubfinderAdapter
 from .reconnaissance.amass import AmassAdapter
+from .reconnaissance.httpx_probe import HttpxAdapter
+from .reconnaissance.naabu import NaabuAdapter
+from .reconnaissance.gau import GauAdapter
 from .reconnaissance.katana import KatanaAdapter
 from .scanning.nuclei import NucleiAdapter
 from .scanning.ffuf import FfufAdapter
 from .validation.sqlmap_limited import SqlmapLimitedAdapter
+from .validation.dalfox import DalfoxAdapter
 
 
 class ToolRegistry:
@@ -15,10 +19,14 @@ class ToolRegistry:
         for adapter in [
             SubfinderAdapter(),
             AmassAdapter(),
+            HttpxAdapter(),
+            NaabuAdapter(),
+            GauAdapter(),
             KatanaAdapter(),
             NucleiAdapter(),
             FfufAdapter(),
             SqlmapLimitedAdapter(),
+            DalfoxAdapter(),
         ]:
             self.register(adapter)
 
