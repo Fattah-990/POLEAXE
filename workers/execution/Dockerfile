@@ -33,6 +33,13 @@ RUN git clone --depth 1 --branch 1.8.12 https://github.com/sqlmapproject/sqlmap.
     ln -s /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap && \
     chmod +x /opt/sqlmap/sqlmap.py
 
+RUN useradd -m -u 10001 -s /usr/sbin/nologin poleaxe
+
+WORKDIR /app
+COPY apps/api/requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+# Copy Go binaries AFTER pip install so Python httpx CLI stub cannot overwrite ProjectDiscovery httpx
 COPY --from=toolbuilder /go/bin/subfinder /usr/local/bin/subfinder
 COPY --from=toolbuilder /go/bin/nuclei /usr/local/bin/nuclei
 COPY --from=toolbuilder /go/bin/katana /usr/local/bin/katana
@@ -42,12 +49,6 @@ COPY --from=toolbuilder /go/bin/httpx /usr/local/bin/httpx
 COPY --from=toolbuilder /go/bin/naabu /usr/local/bin/naabu
 COPY --from=toolbuilder /go/bin/gau /usr/local/bin/gau
 COPY --from=toolbuilder /go/bin/dalfox /usr/local/bin/dalfox
-
-RUN useradd -m -u 10001 -s /usr/sbin/nologin poleaxe
-
-WORKDIR /app
-COPY apps/api/requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY packages /app/packages
 COPY apps/api /app/apps/api
