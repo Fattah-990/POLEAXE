@@ -26,6 +26,8 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/apps/api:${{ github.workspace }}/apps
           ENVIRONMENT: testing
+          LOCAL_STORAGE_DIR: ${{ runner.temp }}/poleaxe_ci/storage
+          WORK_DIR_BASE: ${{ runner.temp }}/poleaxe_ci/jobs
         run: pytest apps/api/tests -q
 
       - name: Validate docker-compose configuration
@@ -51,5 +53,5 @@ jobs:
 
       - name: Install dependencies & build Next.js app
         run: |
-          npm ci
+          if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
           npm run build
