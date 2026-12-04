@@ -31,7 +31,7 @@ jobs:
         run: pytest apps/api/tests -q
 
       - name: Validate docker-compose configuration
-        run: docker compose config --quiet
+        run: cp .env.example .env && docker compose config --quiet
 
       - name: Check for local host paths and sensitive tracked files
         run: |
