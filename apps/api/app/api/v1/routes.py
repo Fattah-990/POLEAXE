@@ -64,6 +64,7 @@ from app.schemas.schemas import (
     ValidationReplayRequest,
 )
 from app.services.audit import record_audit, verify_audit_chain
+from app.services.egress_client import revoke_egress_session
 from app.services.reports import build_report_bytes
 from app.services.repositories import (
     ensure_default_resources,
@@ -899,6 +900,7 @@ def cancel_job(job_id: str, user: User = Depends(get_current_user), db: Session 
         job.ended_at = datetime.now(timezone.utc)
         job.error_message = "Cancelled by operator."
         db.commit()
+        revoke_egress_session(job.id)
         record_audit(db, actor=user.email, action="job.cancel", owner_id=user.id, project_id=job.project_id, target_ref=job.id)
     return _serialize_job(job)
 

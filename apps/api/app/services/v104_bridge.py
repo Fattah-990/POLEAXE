@@ -7,16 +7,37 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.databus.bus import AssetEntity, Provenance, SCHEMA_VERSION, UniversalDataBus, normalize_url_parts
-from app.models.models import Asset, Evidence, Finding, Job, JobApproval, Project
+from app.models.models import Asset, AssetSource, Evidence, Finding, Job, JobApproval, Project
 from app.plugins.registry import PluginRegistry
 from app.policy.engine import EngagementMode, ProjectSecurityPolicy
 
 
 TOOL_TO_CAPABILITY: dict[str, str] = {
     "httpx": "http_probe",
+    "httpx_probe": "http_probe",
     "naabu": "port_scan_connect",
     "gau": "historical_url_mining",
+    "katana": "historical_url_mining",
+    "subfinder": "subdomain_discovery",
+    "amass": "subdomain_discovery",
+    "ffuf": "content_discovery",
+    "nuclei": "misconfig_header_audit",
     "dalfox": "xss_targeted_validation",
+    "sqlmap_limited": "sqli_targeted_validation",
+}
+
+TOOL_TO_RISK_CLASS: dict[str, str] = {
+    "httpx": "recon",
+    "httpx_probe": "recon",
+    "naabu": "recon",
+    "gau": "recon",
+    "katana": "recon",
+    "subfinder": "recon",
+    "amass": "recon",
+    "ffuf": "misconfig_low_med",
+    "nuclei": "misconfig_low_med",
+    "dalfox": "injection",
+    "sqlmap_limited": "injection",
 }
 
 COMPLETED_JOB_STATUSES = {"Completed", "Succeeded", "Done", "Finished"}
@@ -50,6 +71,23 @@ def _as_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
+def _record_tool_coverage(
+    bus: UniversalDataBus,
+    host: str,
+    tool_key: str,
+    endpoint_key: str | None = None,
+) -> None:
+    tkey = (tool_key or "").strip().lower()
+    if not host or tkey not in TOOL_TO_CAPABILITY:
+        return
+    cap = TOOL_TO_CAPABILITY[tkey]
+    rc = TOOL_TO_RISK_CLASS.get(tkey)
+    bus.tool_runs_by_asset.setdefault(host, set()).add(tkey)
+    bus.record_capability_run(host, cap, risk_class=rc)
+    if endpoint_key and endpoint_key in bus.endpoints:
+        bus.record_endpoint_coverage(endpoint_key, capability=cap, risk_class=rc)
+
+
 def build_project_security_policy(db: Session, proj: Project) -> ProjectSecurityPolicy:
     now = datetime.now(timezone.utc)
     approvals = (
@@ -65,6 +103,8 @@ def build_project_security_policy(db: Session, proj: Project) -> ProjectSecurity
     for appr in approvals:
         if _as_utc(appr.expires_at) <= now:
             continue
+        if appr.tool_key.startswith("reject:"):
+            continue
         if appr.tool_key.startswith("cap:"):
             approved_caps.add(appr.tool_key.removeprefix("cap:"))
         elif appr.tool_key in TOOL_TO_CAPABILITY:
@@ -72,15 +112,16 @@ def build_project_security_policy(db: Session, proj: Project) -> ProjectSecurity
 
     mode = EngagementMode.BUG_BOUNTY_PENTEST
     assessment = (proj.assessment_type or "").lower()
-    if "recon" in assessment:
-        mode = EngagementMode.RECON_ONLY
-    elif "private" in assessment or "lab" in assessment:
-        mode = EngagementMode.PRIVATE_LAB
+    if any(k in assessment for k in ("recon", "compliance", "passive")):
+        mode = EngagementMode.COMPLIANCE_SAFE
+    elif any(k in assessment for k in ("private", "lab", "redteam")):
+        mode = EngagementMode.FULL_LAB_REDTEAM
 
     return ProjectSecurityPolicy(
         project_id=proj.id,
         mode=mode,
         approved_run_capabilities=tuple(sorted(approved_caps)),
+        explicit_lab_authorization=(mode == EngagementMode.FULL_LAB_REDTEAM and bool(proj.authorization_confirmed)),
     )
 
 
@@ -100,6 +141,17 @@ def _normalize_finding_url(finding: Finding) -> str | None:
 def build_project_databus(db: Session, proj: Project) -> tuple[UniversalDataBus, list[str]]:
     bus = UniversalDataBus(project_id=proj.id)
 
+    source_rows = (
+        db.query(AssetSource.asset_id, AssetSource.source_type)
+        .join(Asset, Asset.id == AssetSource.asset_id)
+        .filter(Asset.project_id == proj.id)
+        .all()
+    )
+    sources_by_asset: dict[str, set[str]] = {}
+    for aid, stype in source_rows:
+        if stype:
+            sources_by_asset.setdefault(aid, set()).add(str(stype).strip().lower())
+
     assets = db.query(Asset).filter(Asset.project_id == proj.id).all()
     for asset in assets:
         raw_val = (asset.canonical_value or "").strip()
@@ -107,38 +159,51 @@ def build_project_databus(db: Session, proj: Project) -> tuple[UniversalDataBus,
             continue
         meta: dict[str, Any] = asset.meta if isinstance(asset.meta, dict) else {}
         source_tool = str(meta.get("source_tool") or "asset_inventory")
+        asset_tools = set(sources_by_asset.get(asset.id, set()))
+        if source_tool and source_tool != "asset_inventory":
+            asset_tools.add(source_tool.strip().lower())
+        primary_tool = sorted(asset_tools)[0] if asset_tools else source_tool
         prov = Provenance(
             job_id=f"asset-{asset.id}",
             project_id=proj.id,
             scope_snapshot_id=f"project-{proj.id}",
-            tool_key=source_tool,
+            tool_key=primary_tool,
             plugin_version="1.0.0",
         )
         if "://" in raw_val or asset.asset_type in ("url", "endpoint"):
             url = raw_val if "://" in raw_val else f"https://{raw_val}"
+            _, host, port, path, _ = normalize_url_parts(url)
+            method = str(meta.get("method") or "GET").upper()
             bus.ingest_canonical_record(
                 {
                     "schema_version": SCHEMA_VERSION,
                     "entity_type": "endpoint",
                     "url": url,
-                    "method": str(meta.get("method") or "GET").upper(),
+                    "method": method,
                 },
                 prov,
             )
+            if host:
+                ep_key = f"endpoint:{host}:{port}:{method}:{path}"
+                for tk in asset_tools:
+                    _record_tool_coverage(bus, host, tk, endpoint_key=ep_key)
         else:
             _, host, _, _, _ = normalize_url_parts(raw_val)
             if host:
                 asset_key = f"asset:{host}"
-                bus.assets.setdefault(
+                asset_ent = bus.assets.setdefault(
                     asset_key,
                     AssetEntity(canonical_dedup_key=asset_key, host=host),
-                ).sources.add(source_tool)
+                )
+                asset_ent.sources.add(primary_tool)
+                for tk in asset_tools:
+                    asset_ent.sources.add(tk)
+                    _record_tool_coverage(bus, host, tk)
 
     jobs = db.query(Job).filter(Job.project_id == proj.id).all()
     for job in jobs:
         if job.status not in COMPLETED_JOB_STATUSES:
             continue
-        cap = TOOL_TO_CAPABILITY.get(job.tool_key)
         targets = job.targets_json if isinstance(job.targets_json, list) else []
         for target in targets:
             t_str = str(target).strip()
@@ -153,12 +218,8 @@ def build_project_databus(db: Session, proj: Project) -> tuple[UniversalDataBus,
                 AssetEntity(canonical_dedup_key=asset_key, host=host),
             ).sources.add(job.tool_key)
             bus.tool_runs_by_asset.setdefault(host, set()).add(job.tool_key)
-            if cap:
-                bus.record_capability_run(host, cap)
-                if "://" in t_str:
-                    ep_key = f"endpoint:{host}:{port}:GET:{path}"
-                    if ep_key in bus.endpoints:
-                        bus.record_endpoint_coverage(ep_key, capability=cap)
+            ep_key = f"endpoint:{host}:{port}:GET:{path}" if "://" in t_str else None
+            _record_tool_coverage(bus, host, job.tool_key, endpoint_key=ep_key)
 
     evidences = (
         db.query(Evidence)

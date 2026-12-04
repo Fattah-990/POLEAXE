@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import threading
 from urllib.parse import urlparse
@@ -84,6 +85,15 @@ class EgressForwardProxy:
         if auth.lower().startswith("bearer "):
             token = auth.split(" ", 1)[1].strip()
             return token.split(":", 1)[0]
+        if auth.lower().startswith("basic "):
+            encoded = auth.split(" ", 1)[1].strip()
+            try:
+                decoded = base64.b64decode(encoded).decode("utf-8", errors="ignore")
+                user = decoded.split(":", 1)[0].strip()
+                if user:
+                    return user
+            except Exception:
+                return None
         return None
 
     async def _send_error(self, writer: asyncio.StreamWriter, status: int, reason: str, msg: str) -> None:

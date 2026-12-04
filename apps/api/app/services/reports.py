@@ -134,6 +134,79 @@ def build_report_bytes(
         return buf.getvalue().encode("utf-8"), "text/csv"
 
     if fmt == "md":
+        if any(k in (report_type or "").lower() for k in ("bounty", "hackerone", "bugcrowd", "intigriti", "triage")):
+            bounty_lines = [
+                f"# {title}",
+                "",
+                f"> **Program / Project:** {project.name} ({project.target_organization})",
+                f"> **Submission Format:** {report_type} | **Version:** {version} | **Generated:** {now_str}",
+                f"> **Authorization / Scope Ref:** {project.authorization_ref or 'Authorized Bug Bounty Program'}",
+                f"> **Severity Summary:** Critical: {sev_counts['critical']} | High: {sev_counts['high']} | Medium: {sev_counts['medium']} | Low: {sev_counts['low']} | Info: {sev_counts['info']}",
+                "",
+            ]
+            if executive_summary:
+                bounty_lines.extend(["## Executive Context", executive_summary.strip(), ""])
+
+            if not ordered:
+                bounty_lines.append("_No findings selected for this submission._\n")
+            else:
+                for idx, f in enumerate(ordered, 1):
+                    bounty_lines.extend([
+                        "---",
+                        "",
+                        f"## {idx}. [{f.severity.upper()}] {f.title}",
+                        "",
+                        "### Summary",
+                        f.description.strip() if f.description else "Security vulnerability identified within authorized program scope.",
+                        "",
+                        "### Asset & Vulnerability Metadata",
+                        "| Field | Value |",
+                        "|---|---|",
+                        f"| **Affected Asset** | `{f.affected_asset or '-'}` |",
+                        f"| **Vulnerable Endpoint** | `{f.endpoint or '-'}` |",
+                        f"| **Severity** | **{f.severity.upper()}** |",
+                        f"| **Weakness (CWE / CVE)** | `{f.cwe or '-'}` / `{f.cve or '-'}` |",
+                        f"| **Validation Status** | `{f.status}` (Confidence: `{f.confidence}`) |",
+                        "",
+                        "### Steps To Reproduce",
+                        (f.reproduction_steps or "1. Navigate to the affected endpoint above.\n2. Observe the behavior documented in Supporting Material.").strip(),
+                        "",
+                        "### Impact",
+                        (f.impact or "Allows an attacker to exploit the weakness described above against the affected asset.").strip(),
+                        "",
+                        "### Supporting Material / Proof of Concept",
+                    ])
+                    evs = ev_by_finding.get(f.id, [])
+                    if evs:
+                        for e in evs:
+                            bounty_lines.append(
+                                f"- `{e.filename}` (`{e.evidence_type}`, redaction: `{e.redaction_state}`) — SHA-256: `{e.sha256}`"
+                            )
+                    else:
+                        bounty_lines.append("- _Attach captured HTTP request/response or screenshots from POLEAXE Evidence Manager._")
+                    bounty_lines.extend([
+                        "",
+                        "### Recommended Remediation",
+                        (f.remediation or "Apply least-privilege validation and secure configuration controls on the affected component.").strip(),
+                        "",
+                    ])
+
+            bounty_lines.extend([
+                "---",
+                "",
+                "## Authorized Scope Reference",
+                "| Rule | Type | Target |",
+                "|---|---|---|",
+            ])
+            for s in scopes:
+                bounty_lines.append(f"| {'IN SCOPE' if s.is_inclusion else 'OUT OF SCOPE'} | `{s.entry_type}` | `{s.value}` |")
+            bounty_lines.extend([
+                "",
+                "---",
+                "*Prepared with POLEAXE Workbench — Fail-Closed Scope & Evidence-Verified Workflow.*",
+            ])
+            return "\n".join(bounty_lines).encode("utf-8"), "text/markdown"
+
         lines = [
             f"# {title}",
             f"**Report Type:** {report_type} | **Version:** {version} | **Generated:** {now_str}",

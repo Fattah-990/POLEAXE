@@ -1,0 +1,57 @@
+name: POLEAXE CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend-and-compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r apps/api/requirements.txt pytest
+
+      - name: Run unit & integration tests
+        env:
+          PYTHONPATH: /home/runner/work/poleaxe/poleaxe:/home/runner/work/poleaxe/poleaxe/apps/api
+          ENVIRONMENT: testing
+        run: pytest apps/api/tests -q
+
+      - name: Validate docker-compose configuration
+        run: docker compose config --quiet
+
+      - name: Check for local host paths and sensitive tracked files
+        run: |
+          test -z "$(git ls-files | grep -iE '(^\.env$|\.pem$|\.key$|\.sqlite|\.db$|\.bak$)')"
+          ! git grep -nE '/home/fattah|poleaxe-alpha-internal-jwt-secret' -- ':!apps/api/tests/*' ':!.github/workflows/*'
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies & build Next.js app
+        run: |
+          npm ci
+          npm run build

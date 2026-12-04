@@ -29,6 +29,8 @@ from app.models.models import (
     ScopeEntry,
 )
 from app.services.audit import record_audit
+from app.services.egress_client import register_egress_session, revoke_egress_session
+from app.services.notifier import send_job_alert
 from app.services.storage import storage_service
 from app.workers.celery_app import celery_app
 from packages.scope_engine.engine import ScopeBlockedError, ScopeEngine, ScopeRule
@@ -70,6 +72,137 @@ def _append_event(db: Session, job_id: str, seq: int, event_type: str, payload: 
     )
     db.add(ev)
     db.commit()
+
+
+CHUNKABLE_TOOL_SIZES: dict[str, int] = {
+    "httpx": 50,
+    "httpx_probe": 50,
+    "naabu": 30,
+    "nuclei": 25,
+    "katana": 20,
+}
+
+
+def _chunk_targets(tool_key: str, targets: list[str]) -> list[list[str]]:
+    if not targets:
+        return []
+    tkey = (tool_key or "").strip().lower()
+    default_size = CHUNKABLE_TOOL_SIZES.get(tkey)
+    if not default_size:
+        return [list(targets)]
+    raw_override = os.environ.get("TARGET_CHUNK_SIZE", "").strip()
+    chunk_size = default_size
+    if raw_override.isdigit() and int(raw_override) > 0:
+        chunk_size = int(raw_override)
+    if len(targets) <= chunk_size:
+        return [list(targets)]
+    return [list(targets[i : i + chunk_size]) for i in range(0, len(targets), chunk_size)]
+
+
+def _ingest_parsed_results(
+    db,
+    project,
+    job,
+    adapter,
+    classify_engine,
+    parsed: dict,
+) -> tuple[int, int, list[dict]]:
+    assets_added = 0
+    findings_added = 0
+    new_finding_summaries: list[dict] = []
+
+    for na in parsed.get("assets", []):
+        existing = (
+            db.query(Asset)
+            .filter(Asset.project_id == project.id, Asset.canonical_value == na.canonical_value)
+            .first()
+        )
+        sc = classify_engine.validate(na.canonical_value)
+        sc_status = (
+            "in_scope"
+            if sc.allowed
+            else ("excluded" if sc.matched_rule and sc.matched_rule.startswith("EXCLUDE:") else "unverified")
+        )
+
+        if existing:
+            existing.last_seen = datetime.now(timezone.utc)
+            existing.scope_status = sc_status
+            asset_obj = existing
+        else:
+            asset_obj = Asset(
+                project_id=project.id,
+                asset_type=na.asset_type,
+                canonical_value=na.canonical_value,
+                scope_status=sc_status,
+                confidence=na.confidence,
+                meta=na.metadata,
+            )
+            db.add(asset_obj)
+            db.flush()
+            assets_added += 1
+
+        db.add(AssetSource(asset_id=asset_obj.id, job_id=job.id, source_type=job.tool_key, confidence=na.confidence))
+
+    for nf in parsed.get("findings", []):
+        dedup_raw = f"{project.id}|{nf.title.lower()}|{nf.affected_asset.lower()}|{nf.endpoint.lower()}"
+        dedup_hash = hashlib.sha256(dedup_raw.encode("utf-8")).hexdigest()
+        existing_f = db.query(Finding).filter(Finding.project_id == project.id, Finding.dedup_hash == dedup_hash).first()
+
+        if existing_f:
+            finding_obj = existing_f
+        else:
+            finding_obj = Finding(
+                project_id=project.id,
+                title=nf.title,
+                severity=nf.severity,
+                confidence=nf.confidence,
+                status="Needs Review",
+                affected_asset=nf.affected_asset or (job.targets_json[0] if job.targets_json else ""),
+                endpoint=nf.endpoint,
+                cve=nf.cve,
+                cwe=nf.cwe,
+                dedup_hash=dedup_hash,
+                description=nf.description,
+                impact=nf.impact,
+                remediation=nf.remediation,
+                references_json=nf.references,
+            )
+            db.add(finding_obj)
+            db.flush()
+            findings_added += 1
+            new_finding_summaries.append(
+                {
+                    "id": finding_obj.id,
+                    "title": finding_obj.title,
+                    "severity": finding_obj.severity,
+                    "affected_asset": finding_obj.affected_asset,
+                    "endpoint": finding_obj.endpoint,
+                }
+            )
+
+        db.add(FindingSource(finding_id=finding_obj.id, job_id=job.id, source_ref=job.tool_key))
+        if nf.raw_evidence:
+            ev_bytes = redact_sensitive(nf.raw_evidence).encode("utf-8")
+            ev_key = f"projects/{project.id}/findings/{finding_obj.id}/evidence_{job.id[:8]}.txt"
+            ev_sha, ev_size = storage_service.put_bytes(ev_key, ev_bytes, "text/plain")
+            db.add(
+                Evidence(
+                    project_id=project.id,
+                    finding_id=finding_obj.id,
+                    job_id=job.id,
+                    title=f"{adapter.name} Finding Artifact: {nf.title[:80]}",
+                    evidence_type="raw_output",
+                    filename=f"finding_{finding_obj.id[:8]}.txt",
+                    storage_key=ev_key,
+                    sha256=ev_sha,
+                    mime_type="text/plain",
+                    size_bytes=ev_size,
+                    redaction_state="sanitized",
+                    source_tool=job.tool_key,
+                )
+            )
+
+    return assets_added, findings_added, new_finding_summaries
 
 
 def run_job_sync(job_id: str) -> None:
@@ -143,19 +276,142 @@ def run_job_sync(job_id: str) -> None:
             fresh = db.query(Job.status).filter(Job.id == job.id).first()
             return bool(fresh and fresh[0] == "Cancelled")
 
-        ctx = ExecutionContext(
+        egress_env = register_egress_session(
             job_id=job.id,
-            work_dir=work_dir,
-            timeout_seconds=int(validated_cfg.get("timeout_seconds", 300)),
-            on_log=on_log,
-            is_cancelled=is_cancelled,
-            repositories_dir=settings.REPOSITORIES_DIR,
+            project_id=project.id,
+            tool_key=job.tool_key,
+            scopes=scopes,
+            targets=job.targets_json or [],
+            validated_cfg=validated_cfg,
+            allow_private_lab=bool(getattr(settings, "ALLOW_PRIVATE_LAB", False)),
+            allowed_lab_cidrs=str(getattr(settings, "ALLOWED_LAB_CIDRS", "") or ""),
         )
+        if egress_env:
+            _append_event(
+                db,
+                job.id,
+                seq,
+                "system",
+                "Egress Gateway session registered (fail-closed DNS pinning & SSRF guard active).",
+            )
+            seq += 1
 
-        result = adapter.execute(argv, ctx)
+        timeout_sec = int(validated_cfg.get("timeout_seconds", 300))
+        chunks = _chunk_targets(job.tool_key, list(job.targets_json or []))
+        if not chunks:
+            chunks = [list(job.targets_json or [])]
+        total_chunks = len(chunks)
+        if total_chunks > 1:
+            _append_event(
+                db,
+                job.id,
+                seq,
+                "system",
+                f"Target chunking active: splitting {len(job.targets_json or [])} targets into {total_chunks} batches for resilient incremental ingestion.",
+            )
+            seq += 1
 
-        # Store raw output artifact with SHA-256
-        raw_blob = f"=== COMMAND ===\n{job.command_preview}\n\n=== STDOUT ===\n{result.stdout}\n\n=== STDERR ===\n{result.stderr}\n".encode("utf-8")
+        classify_engine = build_scope_engine_for_project(project, scopes, resolve_dns=False)
+        assets_added = 0
+        findings_added = 0
+        new_finding_summaries: list[dict] = []
+        stdout_parts: list[str] = []
+        stderr_parts: list[str] = []
+        total_duration = 0.0
+        timed_out_chunks = 0
+        cancelled = False
+        binary_missing = False
+        last_exit_code = 0
+        last_stderr = ""
+
+        try:
+            for idx, chunk_targets in enumerate(chunks, 1):
+                if is_cancelled():
+                    cancelled = True
+                    break
+
+                if total_chunks == 1:
+                    chunk_dir = work_dir
+                    chunk_argv = argv
+                else:
+                    chunk_dir = os.path.join(work_dir, f"chunk_{idx:03d}")
+                    chunk_argv = adapter.build_argv(validated_cfg, chunk_targets, chunk_dir)
+                    _append_event(
+                        db,
+                        job.id,
+                        seq,
+                        "status",
+                        f"Executing batch {idx}/{total_chunks} ({len(chunk_targets)} targets)...",
+                    )
+                    seq += 1
+
+                ctx = ExecutionContext(
+                    job_id=job.id,
+                    work_dir=chunk_dir,
+                    timeout_seconds=timeout_sec,
+                    env_overrides=egress_env,
+                    on_log=on_log,
+                    is_cancelled=is_cancelled,
+                    repositories_dir=settings.REPOSITORIES_DIR,
+                )
+                chunk_res = adapter.execute(chunk_argv, ctx)
+                total_duration += float(chunk_res.duration_seconds or 0.0)
+                last_exit_code = chunk_res.exit_code
+                if chunk_res.stderr:
+                    last_stderr = chunk_res.stderr
+                if chunk_res.stdout:
+                    header = f"--- BATCH {idx}/{total_chunks} ---\n" if total_chunks > 1 else ""
+                    stdout_parts.append(header + chunk_res.stdout)
+                if chunk_res.stderr:
+                    header = f"--- BATCH {idx}/{total_chunks} ---\n" if total_chunks > 1 else ""
+                    stderr_parts.append(header + chunk_res.stderr)
+
+                parsed = adapter.parse_and_normalize(chunk_res, chunk_dir)
+                c_assets, c_findings, c_summaries = _ingest_parsed_results(
+                    db, project, job, adapter, classify_engine, parsed
+                )
+                assets_added += c_assets
+                findings_added += c_findings
+                new_finding_summaries.extend(c_summaries)
+
+                job.assets_found_count = assets_added
+                job.findings_found_count = findings_added
+                job.progress = min(95, 10 + int(85 * idx / total_chunks))
+                db.commit()
+
+                if chunk_res.cancelled:
+                    cancelled = True
+                    break
+                if chunk_res.binary_missing:
+                    binary_missing = True
+                    break
+                if chunk_res.timed_out:
+                    timed_out_chunks += 1
+                    _append_event(
+                        db,
+                        job.id,
+                        seq,
+                        "stderr",
+                        f"Batch {idx}/{total_chunks} exceeded {timeout_sec}s timeout; partial results preserved (+{c_assets} assets, +{c_findings} findings).",
+                    )
+                    seq += 1
+                    continue
+                if total_chunks > 1:
+                    _append_event(
+                        db,
+                        job.id,
+                        seq,
+                        "status",
+                        f"Batch {idx}/{total_chunks} completed (+{c_assets} assets, +{c_findings} findings).",
+                    )
+                    seq += 1
+        finally:
+            if egress_env:
+                revoke_egress_session(job.id)
+
+        combined_stdout = "\n".join(stdout_parts)
+        combined_stderr = "\n".join(stderr_parts)
+        raw_blob = f"=== COMMAND ===\n{job.command_preview}\n\n=== STDOUT ===\n{combined_stdout}\n\n=== STDERR ===\n{combined_stderr}\n".encode("utf-8")
         raw_key = f"projects/{project.id}/jobs/{job.id}/raw_output.log"
         sha256, size_bytes = storage_service.put_bytes(raw_key, raw_blob, "text/plain")
         job.raw_output_key = raw_key
@@ -172,118 +428,43 @@ def run_job_sync(job_id: str) -> None:
             size_bytes=size_bytes,
             redaction_state="sanitized",
             source_tool=job.tool_key,
-            notes=f"Auto-captured job output. Exit code: {result.exit_code}",
+            notes=f"Auto-captured job output across {total_chunks} batch(es). Exit code: {last_exit_code}",
         )
         db.add(raw_ev)
-
-        # Parse & normalize assets and findings
-        parsed = adapter.parse_and_normalize(result, work_dir)
-        assets_added = 0
-        findings_added = 0
-
-        # Non-DNS scope engine for fast classification of newly discovered assets
-        classify_engine = build_scope_engine_for_project(project, scopes, resolve_dns=False)
-
-        for na in parsed.get("assets", []):
-            existing = (
-                db.query(Asset)
-                .filter(Asset.project_id == project.id, Asset.canonical_value == na.canonical_value)
-                .first()
-            )
-            sc = classify_engine.validate(na.canonical_value)
-            sc_status = "in_scope" if sc.allowed else ("excluded" if sc.matched_rule and sc.matched_rule.startswith("EXCLUDE:") else "unverified")
-
-            if existing:
-                existing.last_seen = datetime.now(timezone.utc)
-                existing.scope_status = sc_status
-                asset_obj = existing
-            else:
-                asset_obj = Asset(
-                    project_id=project.id,
-                    asset_type=na.asset_type,
-                    canonical_value=na.canonical_value,
-                    scope_status=sc_status,
-                    confidence=na.confidence,
-                    meta=na.metadata,
-                )
-                db.add(asset_obj)
-                db.flush()
-                assets_added += 1
-
-            db.add(AssetSource(asset_id=asset_obj.id, job_id=job.id, source_type=job.tool_key, confidence=na.confidence))
-
-        for nf in parsed.get("findings", []):
-            dedup_raw = f"{project.id}|{nf.title.lower()}|{nf.affected_asset.lower()}|{nf.endpoint.lower()}"
-            dedup_hash = hashlib.sha256(dedup_raw.encode("utf-8")).hexdigest()
-            existing_f = db.query(Finding).filter(Finding.project_id == project.id, Finding.dedup_hash == dedup_hash).first()
-
-            if existing_f:
-                finding_obj = existing_f
-            else:
-                finding_obj = Finding(
-                    project_id=project.id,
-                    title=nf.title,
-                    severity=nf.severity,
-                    confidence=nf.confidence,
-                    status="Needs Review",
-                    affected_asset=nf.affected_asset or (job.targets_json[0] if job.targets_json else ""),
-                    endpoint=nf.endpoint,
-                    cve=nf.cve,
-                    cwe=nf.cwe,
-                    dedup_hash=dedup_hash,
-                    description=nf.description,
-                    impact=nf.impact,
-                    remediation=nf.remediation,
-                    references_json=nf.references,
-                )
-                db.add(finding_obj)
-                db.flush()
-                findings_added += 1
-
-            db.add(FindingSource(finding_id=finding_obj.id, job_id=job.id, source_ref=job.tool_key))
-            if nf.raw_evidence:
-                ev_bytes = redact_sensitive(nf.raw_evidence).encode("utf-8")
-                ev_key = f"projects/{project.id}/findings/{finding_obj.id}/evidence_{job.id[:8]}.txt"
-                ev_sha, ev_size = storage_service.put_bytes(ev_key, ev_bytes, "text/plain")
-                db.add(Evidence(
-                    project_id=project.id,
-                    finding_id=finding_obj.id,
-                    job_id=job.id,
-                    title=f"{adapter.name} Finding Artifact: {nf.title[:80]}",
-                    evidence_type="raw_output",
-                    filename=f"finding_{finding_obj.id[:8]}.txt",
-                    storage_key=ev_key,
-                    sha256=ev_sha,
-                    mime_type="text/plain",
-                    size_bytes=ev_size,
-                    redaction_state="sanitized",
-                    source_tool=job.tool_key,
-                ))
 
         job.assets_found_count = assets_added
         job.findings_found_count = findings_added
         job.progress = 100
         job.ended_at = datetime.now(timezone.utc)
 
-        if result.cancelled:
+        if cancelled:
             job.status = "Cancelled"
-            job.error_message = "Cancelled by operator."
-        elif result.timed_out:
+            job.error_message = (
+                f"Cancelled by operator (partial results preserved: +{assets_added} assets, +{findings_added} findings)."
+                if (assets_added or findings_added)
+                else "Cancelled by operator."
+            )
+        elif timed_out_chunks > 0:
             job.status = "Timed Out"
-            job.error_message = f"Exceeded timeout of {ctx.timeout_seconds}s."
-        elif result.binary_missing or result.exit_code != 0:
+            batch_info = f" on {timed_out_chunks}/{total_chunks} batches" if total_chunks > 1 else ""
+            job.error_message = (
+                f"Exceeded timeout of {timeout_sec}s{batch_info} "
+                f"(partial results preserved: +{assets_added} assets, +{findings_added} findings)."
+            )
+        elif binary_missing or last_exit_code != 0:
             job.status = "Failed"
-            job.error_message = result.stderr[:500] or f"Process exited with code {result.exit_code}"
+            job.error_message = last_stderr[:500] or f"Process exited with code {last_exit_code}"
         else:
             job.status = "Completed"
 
         db.commit()
+        duration_rounded = round(total_duration, 2)
         _append_event(
             db,
             job.id,
             seq,
             "status",
-            f"Finished with status={job.status} (exit={result.exit_code}, duration={result.duration_seconds}s, assets=+{assets_added}, findings=+{findings_added})",
+            f"Finished with status={job.status} (exit={last_exit_code}, duration={duration_rounded}s, batches={total_chunks}, assets=+{assets_added}, findings=+{findings_added})",
         )
         record_audit(
             db,
@@ -292,7 +473,22 @@ def run_job_sync(job_id: str) -> None:
             project_id=project.id,
             target_ref=job.id,
             result="success" if job.status == "Completed" else "failed",
-            meta={"tool": job.tool_key, "assets_added": assets_added, "findings_added": findings_added},
+            meta={
+                "tool": job.tool_key,
+                "batches": total_chunks,
+                "timed_out_batches": timed_out_chunks,
+                "assets_added": assets_added,
+                "findings_added": findings_added,
+            },
+        )
+        send_job_alert(
+            project_name=project.name,
+            tool_key=job.tool_key,
+            job_id=job.id,
+            status=job.status,
+            assets_added=assets_added,
+            findings_added=findings_added,
+            new_findings=new_finding_summaries,
         )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

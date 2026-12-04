@@ -108,11 +108,16 @@ export async function decideHuntApproval(
   projectId: string,
   candidateId: string,
   decision: "approve" | "reject",
-  notes = "Reviewed via POLEAXE Hunt Workbench"
+  notes?: string,
+  autoExecute: boolean = false
 ): Promise<any> {
   return apiFetch(`/projects/${projectId}/hunt/candidates/${candidateId}/approval`, {
     method: "POST",
-    body: JSON.stringify({ decision, notes }),
+    body: JSON.stringify({
+      decision,
+      ...(notes ? { notes } : {}),
+      auto_execute: autoExecute,
+    }),
   });
 }
 

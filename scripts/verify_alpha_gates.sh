@@ -65,7 +65,7 @@ echo "[5/6] Gate 6: Menguji End-to-End Stateless Pull Job + SHA-256 Artifact + T
 $COMPOSE exec -T api-internal-callback python3 - << 'PY'
 import time, httpx
 
-headers = {"X-Control-Secret": "poleaxe-alpha-control-secret"}
+headers = {"X-Control-Secret": "${CONTROL_INTERNAL_SECRET:-dev-only-control-secret}"}
 with httpx.Client(base_url="http://127.0.0.1:8090", timeout=5.0) as c:
     r = c.post(
         "/internal/control/enqueue",

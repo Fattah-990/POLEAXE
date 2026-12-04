@@ -16,3 +16,7 @@ htmlcov/
 /tmp/
 backups/
 *.tar.gz
+*.bak
+*.log
+*.sqlite
+*.db

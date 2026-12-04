@@ -34,11 +34,11 @@ class EnqueueControlRequest(BaseModel):
 def build_app():
     secrets_raw = os.environ.get(
         "WORKER_HMAC_SECRETS",
-        '{"go-core-01":"alpha-go-secret","py-validate-01":"alpha-py-secret"}',
+        '{}',
     )
     worker_secrets = json.loads(secrets_raw)
-    jwt_secret = os.environ.get("INTERNAL_JWT_SECRET", "poleaxe-alpha-internal-jwt-secret-32b!")
-    control_secret = os.environ.get("CONTROL_INTERNAL_SECRET", "poleaxe-alpha-control-secret")
+    jwt_secret = os.environ.get("INTERNAL_JWT_SECRET", "dev-only-internal-jwt-secret-change-me")
+    control_secret = os.environ.get("CONTROL_INTERNAL_SECRET", "dev-only-control-secret-change-me")
     egress_control_url = os.environ.get("EGRESS_CONTROL_URL", "http://egress-gateway:8081")
     artifact_root = Path(os.environ.get("ARTIFACT_ROOT", "/tmp/poleaxe_artifacts"))
 

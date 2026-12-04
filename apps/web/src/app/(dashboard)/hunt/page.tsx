@@ -1,8 +1,10 @@
 "use client";
 import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import {
   CheckCircle2,
   Crosshair,
+  ExternalLink,
   Grid,
   Layers,
   Play,
@@ -31,7 +33,7 @@ export default function HuntWorkbenchPage() {
 
   const [severityFilter, setSeverityFilter] = useState<string>("all");
   const [riskClassFilter, setRiskClassFilter] = useState<string>("all");
-  const [scopeFilter, setScopeFilter] = useState<string>("all");
+  const [scopeFilter, setScopeFilter] = useState<string>("in_scope");
 
   const [candidates, setCandidates] = useState<HuntCandidate[]>([]);
   const [clusters, setClusters] = useState<IntelligenceCluster[]>([]);
@@ -42,6 +44,7 @@ export default function HuntWorkbenchPage() {
   const [correlating, setCorrelating] = useState<boolean>(false);
   const [busyId, setBusyId] = useState<string>("");
   const [message, setMessage] = useState<string>("");
+  const [lastJobId, setLastJobId] = useState<string>("");
   const [error, setError] = useState<string>("");
 
   useEffect(() => {
@@ -115,14 +118,39 @@ export default function HuntWorkbenchPage() {
     }
   };
 
-  const handleApproval = async (candidateId: string, decision: "approve" | "reject") => {
+  const handleApproval = async (
+    candidateId: string,
+    decision: "approve" | "reject",
+    autoExecute: boolean = false
+  ) => {
     if (!projectId) return;
     setBusyId(candidateId);
     setError("");
     setMessage("");
     try {
-      await decideHuntApproval(projectId, candidateId, decision);
-      setMessage(`Candidate ${decision === "approve" ? "approved" : "rejected"}.`);
+      const res = await decideHuntApproval(
+        projectId,
+        candidateId,
+        decision,
+        undefined,
+        autoExecute
+      );
+      if (decision === "approve" && autoExecute) {
+        if (res?.job_id) {
+          setLastJobId(String(res.job_id));
+          setMessage(
+            `Approved & queued ${res.dispatched_tool || res.suggested_tool || "job"} (Job ${String(res.job_id).slice(0, 8)}).`
+          );
+        } else {
+          setLastJobId("");
+          setMessage(
+            `Candidate approved. Execution ${res?.execution_status || "deferred"}${res?.execution_note ? `: ${res.execution_note}` : "."}`
+          );
+        }
+      } else {
+        setLastJobId("");
+        setMessage(`Candidate ${decision === "approve" ? "approved" : "rejected"}.`);
+      }
       await refreshAll();
     } catch (e: any) {
       setError(e.message || "Approval action failed.");
@@ -279,6 +307,20 @@ export default function HuntWorkbenchPage() {
           </div>
         </div>
 
+        {lastJobId && (
+          <div className="p-3 rounded-xl bg-px-success/10 border border-px-success/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-mono text-px-text">
+              Execution queued in worker (Job ID: {lastJobId.slice(0, 8)}...)
+            </span>
+            <Link
+              href={`/monitor?job=${lastJobId}`}
+              className="px-btn-primary text-xs py-1 px-2.5 inline-flex items-center gap-1.5"
+            >
+              <ExternalLink className="w-3.5 h-3.5" /> Open in Execution Monitor
+            </Link>
+          </div>
+        )}
+
         {candidates.length === 0 ? (
           <div className="py-8 text-center text-xs font-mono text-px-muted px-elevated">
             No hunt candidates match the current filter. Run Hunt Mode to generate candidates.
@@ -286,8 +328,19 @@ export default function HuntWorkbenchPage() {
         ) : (
           <div className="space-y-2.5">
             {candidates.map((cand) => {
-              const needsApproval =
-                cand.requires_approval || cand.approval_status === "requires_approval";
+              const scopeLower = (cand.scope_status || "").toLowerCase();
+              const isInScope = ["allowed", "in_scope", "in-scope", "pass"].includes(scopeLower);
+              const statusLower = (cand.approval_status || "").toLowerCase();
+              const isPending =
+                isInScope &&
+                (cand.requires_approval ||
+                  statusLower === "pending" ||
+                  statusLower === "requires_approval") &&
+                statusLower !== "approved" &&
+                statusLower !== "rejected" &&
+                statusLower !== "blocked";
+              const isApproved = isInScope && statusLower === "approved";
+              const isRejected = isInScope && statusLower === "rejected";
               const isBusy = busyId === cand.id;
               return (
                 <div
@@ -317,23 +370,65 @@ export default function HuntWorkbenchPage() {
                     )}
                   </div>
 
-                  {needsApproval && (
-                    <div className="flex items-center gap-2 shrink-0">
+                  {isPending && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => handleApproval(cand.id, "approve")}
+                        onClick={() => handleApproval(cand.id, "approve", true)}
                         className="px-btn-primary text-xs py-1.5 px-3"
+                      >
+                        <Play className="w-3.5 h-3.5" /> Approve &amp; Run
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleApproval(cand.id, "approve", false)}
+                        className="px-btn-secondary text-xs py-1.5 px-3"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" /> Approve
                       </button>
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => handleApproval(cand.id, "reject")}
+                        onClick={() => handleApproval(cand.id, "reject", false)}
                         className="px-btn-danger text-xs py-1.5 px-3"
                       >
                         <XCircle className="w-3.5 h-3.5" /> Reject
+                      </button>
+                    </div>
+                  )}
+
+                  {isApproved && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleApproval(cand.id, "approve", true)}
+                        className="px-btn-primary text-xs py-1.5 px-3"
+                      >
+                        <Play className="w-3.5 h-3.5" /> Run Now
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleApproval(cand.id, "reject", false)}
+                        className="px-btn-danger text-xs py-1.5 px-3"
+                      >
+                        <XCircle className="w-3.5 h-3.5" /> Reject
+                      </button>
+                    </div>
+                  )}
+
+                  {isRejected && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleApproval(cand.id, "approve", false)}
+                        className="px-btn-secondary text-xs py-1.5 px-3"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Re-Approve
                       </button>
                     </div>
                   )}

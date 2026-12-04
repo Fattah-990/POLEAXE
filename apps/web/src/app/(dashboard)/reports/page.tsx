@@ -58,7 +58,7 @@ export default function ReportsPage() {
       </div>
 
       <form onSubmit={handleGenerate} className="px-card p-6 space-y-4">
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
           <div>
             <label className="block text-xs text-px-muted mb-1">Project</label>
             <select className="px-input" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
@@ -67,7 +67,26 @@ export default function ReportsPage() {
               ))}
             </select>
           </div>
-          <div className="md:col-span-2">
+          <div>
+            <label className="block text-xs text-px-muted mb-1">Report Template</label>
+            <select
+              className="px-input"
+              value={reportType}
+              onChange={(e) => {
+                const val = e.target.value;
+                setReportType(val);
+                if (val.toLowerCase().includes("bounty")) {
+                  setFormat("md");
+                }
+              }}
+            >
+              <option value="Technical Report">Technical Pentest Report</option>
+              <option value="Bug Bounty Submission (HackerOne)">Bug Bounty (HackerOne MD)</option>
+              <option value="Bug Bounty Submission (Bugcrowd)">Bug Bounty (Bugcrowd MD)</option>
+              <option value="Bug Bounty Submission (Intigriti)">Bug Bounty (Intigriti MD)</option>
+            </select>
+          </div>
+          <div>
             <label className="block text-xs text-px-muted mb-1">Report Title</label>
             <input className="px-input" required value={title} onChange={(e) => setTitle(e.target.value)} />
           </div>
@@ -80,6 +99,10 @@ export default function ReportsPage() {
               <option value="json">JSON (Structured)</option>
               <option value="csv">CSV (Spreadsheet)</option>
             </select>
+          </div>
+          <div>
+            <label className="block text-xs text-px-muted mb-1">Version</label>
+            <input className="px-input font-mono" value={version} onChange={(e) => setVersion(e.target.value)} />
           </div>
         </div>
 
