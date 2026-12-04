@@ -9,7 +9,6 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
     headers["Content-Type"] = "application/json";
   }
 
-  // Session authentication relies strictly on HttpOnly cookies (credentials: "include")
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers,
@@ -47,8 +46,11 @@ export interface HuntCandidate {
   id: string;
   project_id: string;
   title: string;
+  capability?: string;
+  suggested_tool?: string | null;
   severity: string;
   risk_class: string;
+  perspective?: string;
   scope_status: string;
   approval_status: string;
   requires_approval: boolean;
@@ -82,6 +84,16 @@ export interface CoverageMatrixResponse {
   project_id: string;
   overall_coverage_pct?: number;
   cells: CoverageCell[];
+}
+
+export interface AuthProfileItem {
+  id: string;
+  project_id: string;
+  name: string;
+  header_names: string[];
+  expired?: boolean;
+  expires_at?: string | null;
+  created_at: string;
 }
 
 export async function runHunt(projectId: string, payload: Record<string, any> = {}): Promise<any> {
@@ -121,6 +133,24 @@ export async function decideHuntApproval(
   });
 }
 
+export async function bulkDecideHuntApprovals(
+  projectId: string,
+  candidateIds: string[],
+  decision: "approve" | "reject",
+  autoExecute: boolean = false,
+  notes?: string
+): Promise<any> {
+  return apiFetch(`/projects/${projectId}/hunt/candidates/bulk`, {
+    method: "POST",
+    body: JSON.stringify({
+      candidate_ids: candidateIds,
+      decision,
+      auto_execute: autoExecute,
+      ...(notes ? { notes } : {}),
+    }),
+  });
+}
+
 export async function correlateIntelligence(projectId: string, payload: Record<string, any> = {}): Promise<any> {
   return apiFetch(`/projects/${projectId}/intelligence/correlate`, {
     method: "POST",
@@ -140,4 +170,61 @@ export async function getCoverageMatrix(projectId: string): Promise<CoverageMatr
     overall_coverage_pct: data?.overall_coverage_pct,
     cells: Array.isArray(data?.cells) ? data.cells : Array.isArray(data?.items) ? data.items : [],
   };
+}
+
+export async function listProjectAssets(
+  projectId: string,
+  params: { scope_status?: string; asset_type?: string; live_only?: boolean; has_params?: boolean; limit?: number } = {}
+): Promise<any[]> {
+  const qs = new URLSearchParams();
+  if (params.scope_status) qs.set("scope_status", params.scope_status);
+  if (params.asset_type) qs.set("asset_type", params.asset_type);
+  if (params.live_only) qs.set("live_only", "true");
+  if (params.has_params) qs.set("has_params", "true");
+  if (params.limit) qs.set("limit", String(params.limit));
+  const query = qs.toString() ? `?${qs.toString()}` : "";
+  return apiFetch<any[]>(`/projects/${projectId}/assets${query}`);
+}
+
+export async function importHackerOneScope(
+  projectId: string,
+  payload: { program_name: string; csv_text: string; proxy_json_text?: string; apply: boolean }
+): Promise<any> {
+  return apiFetch(`/projects/${projectId}/scope/import/hackerone`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listAuthProfiles(projectId: string): Promise<AuthProfileItem[]> {
+  return apiFetch<AuthProfileItem[]>(`/projects/${projectId}/auth-profiles`);
+}
+
+export async function createAuthProfile(
+  projectId: string,
+  payload: { name: string; headers: Record<string, string>; ttl_hours?: number }
+): Promise<AuthProfileItem> {
+  return apiFetch<AuthProfileItem>(`/projects/${projectId}/auth-profiles`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteAuthProfile(projectId: string, profileId: string): Promise<any> {
+  return apiFetch(`/projects/${projectId}/auth-profiles/${profileId}`, { method: "DELETE" });
+}
+
+export async function previewEvidence(evidenceId: string): Promise<any> {
+  return apiFetch(`/evidence/${evidenceId}/preview`);
+}
+
+export async function deleteEvidence(evidenceId: string): Promise<any> {
+  return apiFetch(`/evidence/${evidenceId}`, { method: "DELETE" });
+}
+
+export async function changePassword(currentPassword: string, newPassword: string): Promise<any> {
+  return apiFetch("/auth/change-password", {
+    method: "POST",
+    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+  });
 }

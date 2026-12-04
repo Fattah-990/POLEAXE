@@ -60,7 +60,7 @@ export default function ProjectsPage() {
       {showCreate && (
         <form onSubmit={handleCreate} className="px-card p-6 space-y-4">
           <h2 className="font-semibold text-lg">Create Authorized Assessment Project</h2>
-          <div className="p-3 rounded-lg bg-amber-400/10 border border-amber-400/30 text-xs text-amber-200 flex items-center gap-2">
+          <div className="p-3 rounded-lg bg-px-warning/15 border border-px-warning/35 text-xs text-px-warning flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             Adding a target to POLEAXE does not grant legal permission. Document your written authorization reference and Rules of Engagement.
           </div>

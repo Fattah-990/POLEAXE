@@ -93,22 +93,27 @@ class TokenRevocationStore:
     def __init__(self, redis_url: Optional[str] = None) -> None:
         self._redis_url = redis_url
         self._redis = None
-        self._init_attempted = False
+        self._next_retry_at: float = 0.0
+        self._retry_cooldown: float = 30.0
         self._lock = threading.Lock()
         self._local: Dict[str, float] = {}
 
     def _get_redis(self):
         if not self._redis_url:
             return None
-        if self._redis is None and not self._init_attempted:
-            self._init_attempted = True
-            try:
-                import redis  # type: ignore
-                c = redis.Redis.from_url(self._redis_url, decode_responses=True, socket_connect_timeout=1.0, socket_timeout=1.0)
-                c.ping()
-                self._redis = c
-            except Exception:
-                self._redis = None
+        if self._redis is not None:
+            return self._redis
+        now = time.monotonic()
+        if now < self._next_retry_at:
+            return None
+        try:
+            import redis  # type: ignore
+            c = redis.Redis.from_url(self._redis_url, decode_responses=True, socket_connect_timeout=1.0, socket_timeout=1.0)
+            c.ping()
+            self._redis = c
+        except Exception:
+            self._redis = None
+            self._next_retry_at = now + self._retry_cooldown
         return self._redis
 
     def revoke(self, jti: str, exp_ts: int) -> None:
@@ -121,7 +126,8 @@ class TokenRevocationStore:
                 client.setex(f"poleaxe:revoked_jti:{jti}", ttl, "1")
                 return
             except Exception:
-                pass
+                self._redis = None
+                self._next_retry_at = time.monotonic() + self._retry_cooldown
         with self._lock:
             now = time.time()
             self._local = {k: v for k, v in self._local.items() if v > now}
@@ -136,7 +142,8 @@ class TokenRevocationStore:
                 if client.exists(f"poleaxe:revoked_jti:{jti}"):
                     return True
             except Exception:
-                pass
+                self._redis = None
+                self._next_retry_at = time.monotonic() + self._retry_cooldown
         with self._lock:
             exp = self._local.get(jti)
             if exp is None:

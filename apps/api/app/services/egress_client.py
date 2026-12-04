@@ -108,9 +108,16 @@ def build_egress_session_payload(
 
     for s in scopes:
         raw_val = str(getattr(s, "value", "") or "").strip()
+        entry_type = str(getattr(s, "entry_type", "") or "").strip().lower()
         is_inc = bool(getattr(s, "is_inclusion", True))
         if not raw_val:
             continue
+
+        scope_ports = getattr(s, "ports", None)
+        if is_inc and isinstance(scope_ports, (list, tuple, set)):
+            for sp in scope_ports:
+                if isinstance(sp, int) and 1 <= sp <= 65535:
+                    allowed_ports.add(sp)
 
         if is_inc and allow_private_lab and "/" in raw_val and "://" not in raw_val:
             try:
@@ -127,6 +134,13 @@ def build_egress_session_payload(
             target_list = include_patterns if is_inc else exclude_patterns
             if pat not in target_list:
                 target_list.append(pat)
+            # ScopeEngine treats entry_type='domain' as matching both apex and subdomains
+            if entry_type == "domain" and not raw_val.startswith("*."):
+                host_only, _ = _extract_host_and_port(raw_val)
+                if host_only:
+                    sub_pat = rf".+\.{re.escape(host_only)}"
+                    if sub_pat not in target_list:
+                        target_list.append(sub_pat)
 
     # Targets have already passed worker-side ScopeEngine validation
     for t in targets:
@@ -166,6 +180,14 @@ def _build_authenticated_proxy_url(proxy_url: str, job_id: str) -> str:
     return f"{scheme}://{job_id}:poleaxe@{host}:{port}"
 
 
+def _egress_control_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = dict(extra or {})
+    secret = os.environ.get("EGRESS_CONTROL_SECRET", "").strip()
+    if secret:
+        headers["X-Egress-Control-Secret"] = secret
+    return headers
+
+
 def register_egress_session(
     job_id: str,
     project_id: str,
@@ -195,7 +217,7 @@ def register_egress_session(
     req = urllib.request.Request(
         f"{control_url}/internal/egress/sessions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=_egress_control_headers({"Content-Type": "application/json"}),
         method="POST",
     )
     try:
@@ -225,6 +247,7 @@ def revoke_egress_session(job_id: str) -> bool:
         return False
     req = urllib.request.Request(
         f"{control_url}/internal/egress/sessions/{job_id}",
+        headers=_egress_control_headers(),
         method="DELETE",
     )
     try:

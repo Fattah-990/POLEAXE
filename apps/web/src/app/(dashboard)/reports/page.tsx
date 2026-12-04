@@ -13,6 +13,8 @@ export default function ReportsPage() {
   const [version, setVersion] = useState("1.0");
   const [summary, setSummary] = useState("");
   const [methodology, setMethodology] = useState("");
+  const [projectFindings, setProjectFindings] = useState<any[]>([]);
+  const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([]);
   const [generating, setGenerating] = useState(false);
 
   const load = async () => {
@@ -25,6 +27,16 @@ export default function ReportsPage() {
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    if (!projectId) return;
+    apiFetch(`/projects/${projectId}/findings`)
+      .then((rows) => {
+        setProjectFindings(rows || []);
+        setSelectedFindingIds([]);
+      })
+      .catch(() => setProjectFindings([]));
+  }, [projectId]);
 
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -40,6 +52,7 @@ export default function ReportsPage() {
           format,
           executive_summary: summary,
           methodology_notes: methodology,
+          selected_finding_ids: selectedFindingIds,
         }),
       });
       load();
@@ -94,7 +107,7 @@ export default function ReportsPage() {
             <label className="block text-xs text-px-muted mb-1">Export Format</label>
             <select className="px-input font-mono uppercase" value={format} onChange={(e) => setFormat(e.target.value)}>
               <option value="pdf">PDF (Final Report)</option>
-              <option value="html">HTML (Interactive Dark)</option>
+              <option value="html">HTML (Interactive Report)</option>
               <option value="md">Markdown (.md)</option>
               <option value="json">JSON (Structured)</option>
               <option value="csv">CSV (Spreadsheet)</option>
@@ -116,6 +129,34 @@ export default function ReportsPage() {
             <textarea rows={3} className="px-input" value={methodology} onChange={(e) => setMethodology(e.target.value)} placeholder="OWASP WSTG / NIST SP 800-115 testing approach..." />
           </div>
         </div>
+
+        {projectFindings.length > 0 && (
+          <div className="p-3 rounded-lg bg-px-elevated border border-px-border space-y-2">
+            <div className="text-xs font-medium text-px-muted">
+              Select Specific Findings to Include ({selectedFindingIds.length === 0 ? `All ${projectFindings.length}` : `${selectedFindingIds.length} selected`})
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto text-xs">
+              {projectFindings.map((f) => {
+                const checked = selectedFindingIds.includes(f.id);
+                return (
+                  <label key={f.id} className="inline-flex items-center gap-2 cursor-pointer truncate">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelectedFindingIds((prev) =>
+                          checked ? prev.filter((x) => x !== f.id) : [...prev, f.id]
+                        )
+                      }
+                    />
+                    <span className="font-mono uppercase text-[10px] text-px-accent">[{f.severity}]</span>
+                    <span className="truncate text-px-text">{f.title}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <button type="submit" disabled={generating || !projectId} className="px-btn-primary">
           <Plus className="w-4 h-4" /> {generating ? "Compiling Report..." : "Generate Report"}

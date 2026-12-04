@@ -92,14 +92,14 @@ export default function DashboardPage() {
                 {data.scope_health?.assets_total ?? 0}
               </div>
               <div className="text-xs text-px-muted mt-1.5 font-mono">
-                Inc: {data.scope_health?.inclusions ?? 0} • Exc: {data.scope_health?.exclusions ?? 0} • In-Scope:{" "}
+                Rules: {data.scope_health?.inclusions ?? 0} Inc / {data.scope_health?.exclusions ?? 0} Exc • In-Scope:{" "}
                 {data.scope_health?.assets_in_scope ?? 0}
               </div>
             </div>
 
             <div className="px-card p-5">
               <div className="flex items-center justify-between text-px-muted text-xs font-medium">
-                <span>Execution Jobs</span>
+                <span>Active / Queued Jobs</span>
                 <Terminal className="w-4 h-4 text-px-warning" />
               </div>
               <div className="font-display text-3xl font-bold mt-2 text-px-text">
@@ -120,9 +120,11 @@ export default function DashboardPage() {
                 {Object.values(data.findings_severity || {}).reduce((a: number, b: any) => a + Number(b), 0)}
               </div>
               <div className="text-xs text-px-muted mt-1.5 font-mono">
-                Crit: <span className="text-px-danger font-semibold">{data.findings_severity?.critical ?? 0}</span> • High:{" "}
-                <span className="text-px-brand font-semibold">{data.findings_severity?.high ?? 0}</span> • Med:{" "}
-                <span className="text-px-warning font-semibold">{data.findings_severity?.medium ?? 0}</span>
+                C:<span className="text-px-danger font-semibold">{data.findings_severity?.critical ?? 0}</span> • H:
+                <span className="text-px-brand font-semibold">{data.findings_severity?.high ?? 0}</span> • M:
+                <span className="text-px-warning font-semibold">{data.findings_severity?.medium ?? 0}</span> • L:
+                <span className="text-px-info font-semibold">{data.findings_severity?.low ?? 0}</span> • I:
+                <span>{data.findings_severity?.info ?? 0}</span>
               </div>
             </div>
           </div>
@@ -132,7 +134,7 @@ export default function DashboardPage() {
             {[
               { href: "/projects", title: "Manage Projects & Scope", desc: "Define targets, exclusions & RoE", cta: "Manage", icon: FolderKanban },
               { href: "/recon", title: "Run Reconnaissance", desc: "Subfinder, Amass & Katana GUI", cta: "Recon", icon: Radar },
-              { href: "/hunt", title: "Hunt & Intelligence", desc: "Candidates, clusters & coverage", cta: "Hunt v1.0.4", icon: Crosshair },
+              { href: "/hunt", title: "Hunt & Intelligence", desc: "Candidates, clusters & coverage", cta: "Open Hunt", icon: Crosshair },
               { href: "/findings", title: "Review Findings", desc: "Triage severity & confidence", cta: "Review", icon: ShieldAlert },
               { href: "/reports", title: "Export Pentest Report", desc: "PDF, HTML, Markdown & JSON", cta: "Export", icon: Activity },
             ].map((item) => {
@@ -217,9 +219,9 @@ export default function DashboardPage() {
                         </span>
                         <span className="text-px-accent font-semibold truncate">{a.action}</span>
                       </div>
-                      {a.target_ref && (
-                        <div className="text-[11px] text-px-muted truncate">{a.target_ref}</div>
-                      )}
+                      <div className="text-[11px] text-px-muted truncate">
+                        {a.actor}{a.target_ref ? ` • ${a.target_ref}` : ""}
+                      </div>
                     </div>
                   ))}
                 </div>

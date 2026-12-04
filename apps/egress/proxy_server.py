@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hmac
 import threading
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 from apps.egress.policy import EgressPolicyEngine, EgressPolicyError, EgressSessionRegistry, ProjectEgressPolicy
@@ -135,7 +136,13 @@ class EgressForwardProxy:
             k, v = line.split(":", 1)
             kl = k.strip().lower()
             headers[kl] = v.strip()
-            if kl not in ("proxy-authorization", "proxy-connection", "x-poleaxe-job-id"):
+            if kl not in (
+                "proxy-authorization",
+                "proxy-connection",
+                "x-poleaxe-job-id",
+                "connection",
+                "keep-alive",
+            ):
                 raw_header_lines.append(line)
 
         job_id = self._extract_job_id(headers)
@@ -145,10 +152,24 @@ class EgressForwardProxy:
 
         try:
             if method == "CONNECT":
-                host_part, _, port_part = target.partition(":")
+                if target.startswith("["):
+                    host_part, sep, rest = target[1:].partition("]")
+                    if not sep:
+                        await self._send_error(client_writer, 400, "Bad Request", "Malformed IPv6 CONNECT target")
+                        return
+                    port_part = rest[1:] if rest.startswith(":") else ""
+                elif ":" in target:
+                    host_part, _, port_part = target.rpartition(":")
+                else:
+                    host_part, port_part = target, ""
+
+                if not host_part or (port_part and not port_part.isdigit()):
+                    await self._send_error(client_writer, 400, "Bad Request", "Malformed CONNECT target")
+                    return
                 port = int(port_part) if port_part else 443
                 scheme = "https" if port == 443 else "http"
-                decision = self.policy_engine.validate_url(job_id, f"{scheme}://{host_part}:{port}/")
+                url_host = f"[{host_part}]" if ":" in host_part else host_part
+                decision = self.policy_engine.validate_url(job_id, f"{scheme}://{url_host}:{port}/")
             else:
                 decision = self.policy_engine.validate_url(job_id, target)
         except EgressPolicyError as exc:
@@ -176,6 +197,7 @@ class EgressForwardProxy:
                 path = parsed.path or "/"
                 if parsed.query:
                     path = f"{path}?{parsed.query}"
+                raw_header_lines.append("Connection: close")
                 outbound_head = f"{method} {path} {version}\r\n" + "\r\n".join(raw_header_lines) + "\r\n\r\n"
                 remote_writer.write(outbound_head.encode("latin-1"))
                 await remote_writer.drain()
@@ -196,10 +218,17 @@ class EgressForwardProxy:
 def create_egress_control_app(
     registry: EgressSessionRegistry,
     proxy: EgressForwardProxy,
+    control_secret: str | None = None,
 ) -> FastAPI:
     app = FastAPI(title="POLEAXE Egress Gateway Control", docs_url=None, redoc_url=None)
 
-    @app.post("/internal/egress/sessions")
+    def _require_control_secret(x_egress_control_secret: str | None = Header(default=None)) -> None:
+        if not control_secret:
+            return
+        if not x_egress_control_secret or not hmac.compare_digest(x_egress_control_secret, control_secret):
+            raise HTTPException(status_code=403, detail="Invalid or missing egress control secret.")
+
+    @app.post("/internal/egress/sessions", dependencies=[Depends(_require_control_secret)])
     def register_session(req: RegisterSessionRequest):
         registry.register(
             req.job_id,
@@ -215,7 +244,7 @@ def create_egress_control_app(
         )
         return {"registered": True, "job_id": req.job_id}
 
-    @app.delete("/internal/egress/sessions/{job_id}")
+    @app.delete("/internal/egress/sessions/{job_id}", dependencies=[Depends(_require_control_secret)])
     def kill_session(job_id: str):
         closed_sockets = proxy.kill_job_connections(job_id)
         if closed_sockets == 0 and job_id not in getattr(registry, "_sessions", {}):

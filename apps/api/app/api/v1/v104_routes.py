@@ -102,6 +102,13 @@ class HuntCandidateApprovalDecisionRequest(BaseModel):
     auto_execute: bool = False
 
 
+class HuntBulkDecisionRequest(BaseModel):
+    candidate_ids: List[str] = Field(..., min_length=1, max_length=200)
+    decision: Literal["approve", "reject"]
+    notes: str = Field(default="Bulk reviewed via POLEAXE Hunt Workbench", max_length=500)
+    auto_execute: bool = False
+
+
 
 def _is_non_public_ip(host: str) -> bool:
     h = (host or "").strip().strip("[]")
@@ -163,18 +170,23 @@ def _serialize_candidate(
 
     tool_hint = f" [{cand.suggested_tool}]" if getattr(cand, "suggested_tool", None) else ""
     summary_parts = [p for p in [cand.reason, cand.policy_reason, cand.scope_reason] if p]
+    priority = int(getattr(cand, "priority", 75) or 75)
+    confidence_level = "high" if priority >= 90 else ("medium" if priority >= 75 else "low")
 
     return {
         "id": cand.candidate_id,
         "project_id": project_id,
         "title": f"{cand.capability} on {cand.host}{tool_hint}",
+        "capability": cand.capability,
+        "suggested_tool": getattr(cand, "suggested_tool", None),
         "severity": (cand.severity_tier or "medium").lower(),
         "risk_class": (cand.risk_class or "recon").lower(),
+        "perspective": getattr(cand, "perspective", "surface_discovery"),
         "scope_status": (cand.scope_verdict or "unscoped").lower(),
         "approval_status": approval_status,
         "requires_approval": requires_approval,
         "target": cand.target_url or cand.host,
-        "confidence": getattr(cand, "perspective", "surface_discovery"),
+        "confidence": confidence_level,
         "summary": " | ".join(summary_parts),
     }
 
@@ -547,9 +559,11 @@ def decide_workbench_hunt_approval(
                     expires_at=now + timedelta(days=365),
                 )
             )
+        target_hash = _targets_digest([cand.target_url or cand.host])
         db.query(JobApproval).filter(
             JobApproval.project_id == proj.id,
             JobApproval.tool_key == f"cap:{cand.capability}",
+            JobApproval.targets_hash == target_hash,
         ).delete(synchronize_session=False)
         db.commit()
 
@@ -700,6 +714,191 @@ def decide_workbench_hunt_approval(
         "dispatched_tool": dispatched_tool,
         "execution_status": execution_status,
         "execution_note": execution_note,
+    }
+
+
+SINGLE_TARGET_TOOLS = {"ffuf", "gau", "dalfox", "sqlmap_limited"}
+
+
+@router.post("/projects/{project_id}/hunt/candidates/bulk")
+def bulk_decide_workbench_hunt_approvals(
+    project_id: str,
+    req: HuntBulkDecisionRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, project_id)
+    candidates, _, scope_engine, registry, _ = _generate_project_candidates(
+        db, proj, include_blocked=True
+    )
+    cand_map = {c.candidate_id: c for c in candidates}
+    selected = [cand_map[cid] for cid in dict.fromkeys(req.candidate_ids) if cid in cand_map]
+    if not selected:
+        raise HTTPException(status_code=404, detail="No matching hunt candidates found.")
+
+    now = datetime.now(timezone.utc)
+    if req.decision == "reject":
+        rejected_ids: List[str] = []
+        for cand in selected:
+            cand_hash = _targets_digest([cand.candidate_id])
+            existing_reject = (
+                db.query(JobApproval)
+                .filter(
+                    JobApproval.project_id == proj.id,
+                    JobApproval.tool_key == REJECT_TOOL_KEY,
+                    JobApproval.targets_hash == cand_hash,
+                )
+                .first()
+            )
+            if not existing_reject:
+                db.add(
+                    JobApproval(
+                        project_id=proj.id,
+                        user_id=user.id,
+                        tool_key=REJECT_TOOL_KEY,
+                        targets_hash=cand_hash,
+                        justification=f"Bulk rejected {cand.candidate_id}: {(req.notes or '').strip()}"[:500],
+                        approved_at=now,
+                        expires_at=now + timedelta(days=365),
+                    )
+                )
+            target_hash = _targets_digest([cand.target_url or cand.host])
+            db.query(JobApproval).filter(
+                JobApproval.project_id == proj.id,
+                JobApproval.tool_key == f"cap:{cand.capability}",
+                JobApproval.targets_hash == target_hash,
+            ).delete(synchronize_session=False)
+            rejected_ids.append(cand.candidate_id)
+
+        db.commit()
+        record_audit(
+            db,
+            actor=user.email,
+            action="v104.hunt.approval.bulk_reject",
+            owner_id=user.id,
+            project_id=proj.id,
+            target_ref=proj.id,
+            meta={"count": len(rejected_ids)},
+        )
+        return {"project_id": proj.id, "decision": "reject", "processed": len(rejected_ids), "job_ids": []}
+
+    if proj.is_archived or proj.status not in EXECUTABLE_PROJECT_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot approve hunt capabilities on project with status '{proj.status}'.",
+        )
+    if not proj.authorization_confirmed:
+        raise HTTPException(status_code=400, detail="Project authorization must be confirmed first.")
+
+    grouped_targets: Dict[str, List[str]] = {}
+    approved_ids: List[str] = []
+    skipped: List[Dict[str, str]] = []
+
+    for cand in selected:
+        target = cand.target_url or cand.host
+        try:
+            scope_engine.assert_allowed(target)
+        except ScopeBlockedError as exc:
+            skipped.append({"candidate_id": cand.candidate_id, "reason": str(exc)})
+            continue
+
+        resolved = registry.resolve_capability(cand.capability)
+        if not resolved:
+            skipped.append({"candidate_id": cand.candidate_id, "reason": f"No approved plugin for {cand.capability}"})
+            continue
+        plugin, _ = resolved[0]
+
+        cand_hash = _targets_digest([cand.candidate_id])
+        db.query(JobApproval).filter(
+            JobApproval.project_id == proj.id,
+            JobApproval.tool_key == REJECT_TOOL_KEY,
+            JobApproval.targets_hash == cand_hash,
+        ).delete(synchronize_session=False)
+
+        db.add(
+            JobApproval(
+                project_id=proj.id,
+                user_id=user.id,
+                tool_key=f"cap:{cand.capability}",
+                targets_hash=_targets_digest([target]),
+                justification=(req.notes or "Bulk reviewed via POLEAXE Hunt Workbench").strip(),
+                approved_at=now,
+                expires_at=now + timedelta(minutes=15),
+            )
+        )
+        approved_ids.append(cand.candidate_id)
+
+        if req.auto_execute:
+            exec_tool_key, adapter = _resolve_execution_adapter(plugin.tool_key)
+            if adapter and exec_tool_key:
+                grouped_targets.setdefault(exec_tool_key, [])
+                if target not in grouped_targets[exec_tool_key]:
+                    grouped_targets[exec_tool_key].append(target)
+
+    db.commit()
+
+    dispatched_jobs: List[Dict[str, Any]] = []
+    if req.auto_execute and grouped_targets:
+        for exec_tool_key, raw_targets in grouped_targets.items():
+            _, adapter = _resolve_execution_adapter(exec_tool_key)
+            if not adapter:
+                continue
+            target_groups = (
+                [[t] for t in raw_targets[:10]]
+                if exec_tool_key in SINGLE_TARGET_TOOLS
+                else [raw_targets]
+            )
+            for t_group in target_groups:
+                try:
+                    try:
+                        validated = adapter.validate_config(
+                            {"preset": "standard"}, t_group, scope_engine, explicit_approval=True
+                        )
+                    except ValueError:
+                        validated = adapter.validate_config(
+                            {}, t_group, scope_engine, explicit_approval=True
+                        )
+                    argv = adapter.build_argv(validated, t_group, f"/tmp/poleaxe_preview/{proj.id}")
+                    preview_cmd = adapter.format_command_preview(argv)
+                    job = Job(
+                        project_id=proj.id,
+                        tool_key=exec_tool_key,
+                        tool_version=adapter.adapter_version,
+                        preset=str(validated.get("preset") or "standard"),
+                        status="Queued",
+                        targets_json=t_group,
+                        config_json=validated,
+                        command_preview=preview_cmd,
+                        explicit_approval=True,
+                    )
+                    db.add(job)
+                    if proj.status in ("Draft", "Ready"):
+                        proj.status = "Active"
+                    db.commit()
+                    db.refresh(job)
+                    task_id = dispatch_job(job.id)
+                    job.celery_task_id = task_id
+                    db.commit()
+                    dispatched_jobs.append({"job_id": job.id, "tool_key": exec_tool_key, "target_count": len(t_group)})
+                except (ScopeBlockedError, ValueError, BrokerUnavailableError) as exc:
+                    skipped.append({"candidate_id": exec_tool_key, "reason": str(exc)})
+
+    record_audit(
+        db,
+        actor=user.email,
+        action="v104.hunt.approval.bulk_approve",
+        owner_id=user.id,
+        project_id=proj.id,
+        target_ref=proj.id,
+        meta={"approved": len(approved_ids), "jobs_dispatched": len(dispatched_jobs)},
+    )
+    return {
+        "project_id": proj.id,
+        "decision": "approve",
+        "processed": len(approved_ids),
+        "skipped": skipped,
+        "jobs": dispatched_jobs,
+        "job_ids": [j["job_id"] for j in dispatched_jobs],
     }
 
 

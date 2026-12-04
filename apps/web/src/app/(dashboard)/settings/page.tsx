@@ -1,7 +1,7 @@
 "use client";
 import React, { useEffect, useState } from "react";
 import { Shield, KeyRound, CheckCircle2, AlertTriangle, ShieldCheck } from "lucide-react";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, changePassword } from "@/lib/api";
 
 export default function SettingsAuditPage() {
   const [sys, setSys] = useState<any>(null);
@@ -15,6 +15,10 @@ export default function SettingsAuditPage() {
   const [totpCode, setTotpCode] = useState("");
   const [disablePass, setDisablePass] = useState("");
   const [mfaMsg, setMfaMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [curPass, setCurPass] = useState("");
+  const [newPass, setNewPass] = useState("");
+  const [passMsg, setPassMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [auditFilter, setAuditFilter] = useState("");
 
   const loadAll = () => {
     Promise.all([apiFetch("/settings/system"), apiFetch("/auth/me"), apiFetch("/audit-events")]).then(([s, u, e]) => {
@@ -62,6 +66,20 @@ export default function SettingsAuditPage() {
     }
   };
 
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPassMsg(null);
+    try {
+      await changePassword(curPass, newPass);
+      setCurPass("");
+      setNewPass("");
+      setPassMsg({ type: "ok", text: "Operator password updated successfully." });
+      loadAll();
+    } catch (err: any) {
+      setPassMsg({ type: "err", text: err.message });
+    }
+  };
+
   const handleDisableMfa = async (e: React.FormEvent) => {
     e.preventDefault();
     setMfaMsg(null);
@@ -88,13 +106,13 @@ export default function SettingsAuditPage() {
 
       {sys && (
         <div className="px-card p-5 grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
-          <div><span className="text-px-muted block">Version</span><span className="font-mono text-px-brand font-bold">v{sys.version || "1.0.2"}</span></div>
+          <div><span className="text-px-muted block">Version</span><span className="font-mono text-px-brand font-bold">v{sys.version || "1.0.6"}</span></div>
           <div><span className="text-px-muted block">Environment</span><span className="font-mono text-px-accent">{sys.environment}</span></div>
           <div><span className="text-px-muted block">Execution Mode</span><span className="font-mono text-px-text">{sys.execution_mode}</span></div>
           <div><span className="text-px-muted block">Evidence Storage</span><span className="font-mono text-px-text">{sys.storage_backend}</span></div>
           <div><span className="text-px-muted block">Worker DNS Scope Validation</span><span className="font-mono text-px-success">{String(sys.scope_resolve_dns)}</span></div>
-          <div><span className="text-px-muted block">Allow Private Lab Ranges</span><span className="font-mono text-px-warning">{String(sys.allow_private_lab)}</span></div>
-          <div><span className="text-px-muted block">Secure Cookie Default</span><span className="font-mono text-px-success">{String(sys.cookie_secure)}</span></div>
+          <div><span className="text-px-muted block">Allow Private Lab Ranges</span><span className={`font-mono ${sys.allow_private_lab ? "text-px-warning font-semibold" : "text-px-success"}`}>{String(sys.allow_private_lab)}</span></div>
+          <div><span className="text-px-muted block">Secure Cookie Default</span><span className={`font-mono ${sys.cookie_secure ? "text-px-success" : sys.environment === "production" ? "text-px-danger font-semibold" : "text-px-warning"}`}>{String(sys.cookie_secure)}{!sys.cookie_secure && sys.environment === "production" ? " (INSECURE IN PROD)" : ""}</span></div>
           <div><span className="text-px-muted block">Repositories Path</span><span className="font-mono text-px-text">{sys.repositories_dir}</span></div>
         </div>
       )}
@@ -195,13 +213,59 @@ export default function SettingsAuditPage() {
         )}
       </div>
 
+      {/* Operator Password Rotation */}
+      <div className="px-card p-5 space-y-3">
+        <div className="font-semibold text-sm flex items-center gap-2">
+          <KeyRound className="w-4 h-4 text-px-accent" /> Rotate Operator Password
+        </div>
+        {passMsg && (
+          <div
+            className={`p-3 rounded-lg text-xs border ${
+              passMsg.type === "ok"
+                ? "bg-px-success/15 border-px-success/40 text-px-success"
+                : "bg-px-danger/15 border-px-danger/40 text-px-danger"
+            }`}
+          >
+            {passMsg.text}
+          </div>
+        )}
+        <form onSubmit={handleChangePassword} className="flex flex-wrap items-center gap-3">
+          <input
+            type="password"
+            required
+            className="px-input max-w-[240px] text-xs"
+            placeholder="Current password"
+            value={curPass}
+            onChange={(e) => setCurPass(e.target.value)}
+          />
+          <input
+            type="password"
+            required
+            minLength={12}
+            className="px-input max-w-[260px] text-xs"
+            placeholder="New password (min 12 chars)"
+            value={newPass}
+            onChange={(e) => setNewPass(e.target.value)}
+          />
+          <button type="submit" className="px-btn-secondary text-xs">
+            Update Password
+          </button>
+        </form>
+      </div>
+
       {/* Tamper-Evident Audit Log */}
       <div className="px-card overflow-x-auto">
         <div className="p-4 border-b border-px-border flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 font-semibold text-sm">
             <Shield className="w-4 h-4 text-px-accent" /> Audit Events ({events.length})
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <input
+              className="px-input w-56 text-xs py-1.5"
+              placeholder="Filter actor / action / ref..."
+              value={auditFilter}
+              onChange={(e) => setAuditFilter(e.target.value)}
+            />
             {chainStatus && (
               <span
                 className={`text-xs font-mono px-2.5 py-1 rounded border ${
@@ -233,7 +297,7 @@ export default function SettingsAuditPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-px-border/50">
-            {events.map((e) => (
+            {events.filter((e) => !auditFilter.trim() || `${e.actor} ${e.action} ${e.target_ref} ${e.result}`.toLowerCase().includes(auditFilter.trim().toLowerCase())).map((e) => (
               <tr key={e.id}>
                 <td className="p-3 font-mono text-[11px] text-px-muted">{new Date(e.timestamp).toISOString()}</td>
                 <td className="p-3">{e.actor}</td>

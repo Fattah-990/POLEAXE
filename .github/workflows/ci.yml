@@ -24,7 +24,7 @@ jobs:
 
       - name: Run unit & integration tests
         env:
-          PYTHONPATH: /home/runner/work/poleaxe/poleaxe:/home/runner/work/poleaxe/poleaxe/apps/api
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/apps/api
           ENVIRONMENT: testing
         run: pytest apps/api/tests -q
 

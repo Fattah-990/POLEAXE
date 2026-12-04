@@ -78,7 +78,7 @@ CHUNKABLE_TOOL_SIZES: dict[str, int] = {
     "httpx": 50,
     "httpx_probe": 50,
     "naabu": 30,
-    "nuclei": 25,
+    "nuclei": 10,
     "katana": 20,
 }
 
@@ -121,12 +121,18 @@ def _ingest_parsed_results(
         sc_status = (
             "in_scope"
             if sc.allowed
-            else ("excluded" if sc.matched_rule and sc.matched_rule.startswith("EXCLUDE:") else "unverified")
+            else ("excluded" if sc.matched_rule and sc.matched_rule.startswith("EXCLUDE:") else "out_of_scope")
         )
 
         if existing:
             existing.last_seen = datetime.now(timezone.utc)
             existing.scope_status = sc_status
+            merged_meta = dict(existing.meta or {})
+            if isinstance(na.metadata, dict):
+                merged_meta.update({k: v for k, v in na.metadata.items() if v not in (None, "", [])})
+            existing.meta = merged_meta
+            if existing.asset_type == "subdomain" and na.asset_type in ("url", "endpoint"):
+                existing.asset_type = na.asset_type
             asset_obj = existing
         else:
             asset_obj = Asset(
@@ -226,7 +232,15 @@ def run_job_sync(job_id: str) -> None:
 
         scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == project.id).all()
         # WORKER-SIDE SECOND SCOPE VALIDATION (Blueprint Section 10.1 & Lampiran A)
-        scope_engine = build_scope_engine_for_project(project, scopes, resolve_dns=settings.SCOPE_RESOLVE_DNS)
+        is_passive_osint = (
+            job.tool_key in ("subfinder", "gau")
+            or (job.tool_key == "amass" and (job.config_json or {}).get("passive", True) is True)
+        )
+        scope_engine = build_scope_engine_for_project(
+            project,
+            scopes,
+            resolve_dns=False if is_passive_osint else settings.SCOPE_RESOLVE_DNS,
+        )
         registry = get_tool_registry()
         adapter = registry.get(job.tool_key)
 
@@ -344,6 +358,9 @@ def run_job_sync(job_id: str) -> None:
                         f"Executing batch {idx}/{total_chunks} ({len(chunk_targets)} targets)...",
                     )
                     seq += 1
+
+                if job.tool_key == "sqlmap_limited" and egress_env.get("HTTP_PROXY"):
+                    chunk_argv = list(chunk_argv) + ["--proxy", egress_env["HTTP_PROXY"]]
 
                 ctx = ExecutionContext(
                     job_id=job.id,
@@ -472,7 +489,11 @@ def run_job_sync(job_id: str) -> None:
             action=f"job.{job.status.lower().replace(' ', '_')}",
             project_id=project.id,
             target_ref=job.id,
-            result="success" if job.status == "Completed" else "failed",
+            result=(
+                "success"
+                if job.status == "Completed"
+                else ("cancelled" if job.status == "Cancelled" else ("blocked" if job.status == "Blocked" else "failed"))
+            ),
             meta={
                 "tool": job.tool_key,
                 "batches": total_chunks,

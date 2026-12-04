@@ -46,10 +46,13 @@ class AmassAdapter(ToolAdapter):
         scope_engine: ScopeEngine,
         explicit_approval: bool = False,
     ) -> Dict[str, Any]:
-        self._validate_all_targets(targets, scope_engine)
         passive = bool(config.get("passive", True))
         if not passive and not explicit_approval:
             raise ValueError("Active Amass mode requires explicit approval.")
+        if passive:
+            self._validate_passive_domain_targets(targets, scope_engine)
+        else:
+            self._validate_all_targets(targets, scope_engine)
         timeout_min = int(config.get("timeout_minutes", 4))
         if not (1 <= timeout_min <= 10):
             raise ValueError("timeout_minutes must be between 1 and 10")
@@ -62,8 +65,9 @@ class AmassAdapter(ToolAdapter):
     def build_argv(self, validated_config: Dict[str, Any], targets: List[str], work_dir: str) -> List[str]:
         os.makedirs(work_dir, exist_ok=True)
         clean_domains = [
-            t.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
+            t.strip().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].lstrip("*.")
             for t in targets
+            if t.strip()
         ]
         argv = [
             self.binary_name,
@@ -72,8 +76,9 @@ class AmassAdapter(ToolAdapter):
             "-timeout", str(validated_config["timeout_minutes"]),
             "-nocolor",
         ]
-        if validated_config.get("passive", True):
-            argv.append("-passive")
+        # OWASP Amass v4+ is passive by default and removed the legacy -passive flag.
+        if not validated_config.get("passive", True):
+            argv.append("-active")
         return argv
 
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:

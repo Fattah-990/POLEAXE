@@ -8,7 +8,7 @@ export default function ReconPage() {
       <div>
         <h1 className="text-2xl font-bold">Reconnaissance &amp; Asset Discovery</h1>
         <p className="text-sm text-px-muted">
-          Run Subfinder, OWASP Amass, and Katana through schema-validated GUI forms with live command preview and automatic asset deduplication.
+          Run Subfinder, OWASP Amass, HTTPX, Naabu, GAU, and Katana through schema-validated GUI forms with live command preview and automatic asset deduplication.
         </p>
       </div>
       <ToolRunnerPanel category="reconnaissance" />

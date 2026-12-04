@@ -306,3 +306,16 @@ class JobApproval(Base):
     approved_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     consumed_job_id = Column(String(36), nullable=True)
+
+
+class AuthProfile(Base):
+    """Encrypted per-project target authentication headers (Cookies/Bearer tokens) backed by AEAD."""
+    __tablename__ = "auth_profiles"
+    id = Column(String(36), primary_key=True, default=new_uuid)
+    project_id = Column(String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(120), nullable=False)
+    nonce_b64 = Column(String(64), nullable=False)
+    ciphertext_b64 = Column(Text, nullable=False)
+    header_names_json = Column(JSON, default=list, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)

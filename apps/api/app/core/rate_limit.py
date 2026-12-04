@@ -66,22 +66,27 @@ class DistributedRateLimiter:
         self._redis = None
         self._lua = None
         self._fallback = SlidingWindowRateLimiter()
-        self._init_attempted = False
+        self._next_retry_at: float = 0.0
+        self._retry_cooldown: float = 30.0
 
     def _get_redis(self):
         if not self._redis_url:
             return None
-        if self._redis is None and not self._init_attempted:
-            self._init_attempted = True
-            try:
-                import redis  # type: ignore
-                client = redis.Redis.from_url(self._redis_url, decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5)
-                client.ping()
-                self._redis = client
-                self._lua = client.register_script(_REDIS_SLIDING_WINDOW_LUA)
-            except Exception:
-                self._redis = None
-                self._lua = None
+        if self._redis is not None:
+            return self._redis
+        now = time.monotonic()
+        if now < self._next_retry_at:
+            return None
+        try:
+            import redis  # type: ignore
+            client = redis.Redis.from_url(self._redis_url, decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5)
+            client.ping()
+            self._redis = client
+            self._lua = client.register_script(_REDIS_SLIDING_WINDOW_LUA)
+        except Exception:
+            self._redis = None
+            self._lua = None
+            self._next_retry_at = now + self._retry_cooldown
         return self._redis
 
     def check(self, key: str, max_attempts: int, window_seconds: int) -> Tuple[bool, int]:
@@ -93,7 +98,9 @@ class DistributedRateLimiter:
                 res = self._lua(keys=[f"poleaxe:rl:{key}"], args=[now, window_seconds, max_attempts, member])
                 return bool(int(res[0])), int(res[1])
             except Exception:
-                pass
+                self._redis = None
+                self._lua = None
+                self._next_retry_at = time.monotonic() + self._retry_cooldown
         return self._fallback.check(key, max_attempts, window_seconds)
 
     def reset(self, key: str) -> None:
@@ -102,7 +109,9 @@ class DistributedRateLimiter:
             try:
                 client.delete(f"poleaxe:rl:{key}")
             except Exception:
-                pass
+                self._redis = None
+                self._lua = None
+                self._next_retry_at = time.monotonic() + self._retry_cooldown
         self._fallback.reset(key)
 
 

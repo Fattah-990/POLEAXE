@@ -46,12 +46,23 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [user, setUser] = useState<{ email: string; full_name: string; mfa_enabled?: boolean } | null>(null);
-  const [workerOnline] = useState<boolean>(true);
+  const [workerOnline, setWorkerOnline] = useState<boolean>(true);
 
   useEffect(() => {
     apiFetch("/auth/me")
-      .then((u) => setUser(u))
+      .then((u) => {
+        setUser(u);
+        setWorkerOnline(true);
+      })
       .catch(() => router.push("/login"));
+
+    const checkHealth = () => {
+      apiFetch("/auth/config")
+        .then(() => setWorkerOnline(true))
+        .catch(() => setWorkerOnline(false));
+    };
+    const timer = setInterval(checkHealth, 30000);
+    return () => clearInterval(timer);
   }, [router]);
 
   const handleLogout = async () => {

@@ -3,19 +3,20 @@ set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "$0")"
 POLEAXE_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
-VERSION="$(git -C "$POLEAXE_DIR" describe --tags --abbrev=0 2>/dev/null || echo 'v1.0.5')"
+VERSION="$(git -C "$POLEAXE_DIR" describe --tags --abbrev=0 2>/dev/null || echo 'v1.0.6')"
 
 R=$'\033[1;31m'
 W=$'\033[1;37m'
 C=$'\033[0;36m'
 G=$'\033[0;32m'
+Y=$'\033[1;33m'
 N=$'\033[0m'
 
 print_banner() {
   local hdr l1 l2 l3
   hdr="$(printf '      =[ POLEAXE %-37s]=' "$VERSION")"
   l1="$(printf '+ -- --=[ %-12s : %-29s ]' '10 scanners' 'subfinder..sqlmap')"
-  l2="$(printf '+ -- --=[ %-12s : %-29s ]' 'stack' '6 hardened containers')"
+  l2="$(printf '+ -- --=[ %-12s : %-29s ]' 'stack' '7 hardened containers')"
   l3="$(printf '+ -- --=[ %-12s : %-29s ]' 'guardrails' 'fail-closed scope & RoE')"
 
   echo ""
@@ -49,40 +50,85 @@ print_banner() {
   echo ""
 }
 
+gen_hex() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "$1"
+  else
+    python3 -c "import secrets; print(secrets.token_hex($1))"
+  fi
+}
+
+ensure_env() {
+  if [[ ! -f .env ]]; then
+    if [[ ! -f .env.example ]]; then
+      printf "${R}[ERR]${N} Missing .env and .env.example.\n"
+      exit 1
+    fi
+    printf "${C}[INF]${N} First run detected: generating .env with random cryptographic secrets...\n"
+    cp .env.example .env
+    chmod 600 .env
+    sed -i \
+      -e "s|^POLEAXE_SECRET_KEY=REPLACE_WITH_.*|POLEAXE_SECRET_KEY=$(gen_hex 32)|" \
+      -e "s|^POSTGRES_PASSWORD=REPLACE_WITH_.*|POSTGRES_PASSWORD=$(gen_hex 20)|" \
+      -e "s|^MINIO_ROOT_PASSWORD=REPLACE_WITH_.*|MINIO_ROOT_PASSWORD=$(gen_hex 20)|" \
+      -e "s|^EGRESS_CONTROL_SECRET=REPLACE_WITH_.*|EGRESS_CONTROL_SECRET=$(gen_hex 32)|" \
+      .env
+    printf "${G}[OK]${N}  Generated .env (chmod 600). Visit http://localhost to create your first operator.\n"
+  elif grep -q 'REPLACE_WITH_' .env; then
+    printf "${Y}[WARN]${N} .env still contains unedited REPLACE_WITH_* placeholder secrets:\n"
+    grep -n 'REPLACE_WITH_' .env || true
+    printf "${R}[ERR]${N} Replace placeholders in .env (or remove .env to auto-generate) before starting.\n"
+    exit 1
+  fi
+}
+
 cd "$POLEAXE_DIR"
 CMD="${1:-help}"
+
+if docker info >/dev/null 2>&1; then
+  DOCKER_PREFIX=()
+else
+  DOCKER_PREFIX=(sudo)
+fi
+
+if "${DOCKER_PREFIX[@]}" docker compose version >/dev/null 2>&1; then
+  COMPOSE=("${DOCKER_PREFIX[@]}" docker compose)
+else
+  COMPOSE=("${DOCKER_PREFIX[@]}" docker-compose)
+fi
 
 case "$CMD" in
   start|up)
     print_banner
+    ensure_env
     printf "${C}[INF]${N} Starting POLEAXE stack...\n"
-    sudo docker-compose up -d
+    "${COMPOSE[@]}" up -d --wait
     printf "${G}[OK]${N}  UI active at ${W}http://localhost${N}\n"
     ;;
   stop|down)
     print_banner
     printf "${C}[INF]${N} Stopping POLEAXE stack...\n"
-    sudo docker-compose stop
+    "${COMPOSE[@]}" stop
     printf "${G}[OK]${N}  All containers stopped cleanly.\n"
     ;;
   restart)
     print_banner
     printf "${C}[INF]${N} Restarting POLEAXE stack...\n"
-    sudo docker-compose restart
+    "${COMPOSE[@]}" restart
     ;;
   status|ps)
     print_banner
-    sudo docker-compose ps
+    "${COMPOSE[@]}" ps
     ;;
   logs)
     print_banner
     shift || true
-    sudo docker-compose logs -f --tail=50 "$@"
+    "${COMPOSE[@]}" logs -f --tail=50 "$@"
     ;;
   test)
     print_banner
     printf "${C}[INF]${N} Running POLEAXE test suite...\n"
-    sudo docker-compose exec -T api pytest /app/apps/api/tests -q
+    "${COMPOSE[@]}" exec -T api pytest /app/apps/api/tests -q
     ;;
   version|-v|--version)
     print_banner
@@ -90,7 +136,7 @@ case "$CMD" in
   *)
     print_banner
     printf "${W}Usage:${N} poleaxe <command>\n\n"
-    printf "  ${C}start${N}    Start all POLEAXE containers\n"
+    printf "  ${C}start${N}    Start all POLEAXE containers (auto-bootstraps .env on first run)\n"
     printf "  ${C}stop${N}     Stop all containers cleanly\n"
     printf "  ${C}restart${N}  Restart stack services\n"
     printf "  ${C}status${N}   Show container health status\n"

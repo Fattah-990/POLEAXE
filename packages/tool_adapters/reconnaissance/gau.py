@@ -51,7 +51,7 @@ class GauAdapter(ToolAdapter):
 
     @staticmethod
     def _extract_domain(target: str) -> str:
-        raw = target.strip()
+        raw = target.strip().lstrip("*.")
         parsed = urlparse(raw if "://" in raw else f"https://{raw}")
         host = (parsed.hostname or "").strip().lower()
         if not host or not DOMAIN_RE.match(host):
@@ -65,7 +65,7 @@ class GauAdapter(ToolAdapter):
         scope_engine: ScopeEngine,
         explicit_approval: bool = False,
     ) -> Dict[str, Any]:
-        self._validate_all_targets(targets, scope_engine)
+        self._validate_passive_domain_targets(targets, scope_engine)
         if len(targets) != 1:
             raise ValueError("GAU runs against one domain target per job.")
         domain = self._extract_domain(targets[0])

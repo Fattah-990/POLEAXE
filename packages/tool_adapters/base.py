@@ -350,6 +350,57 @@ class ToolAdapter(ABC):
             raise ValueError("At least one target is required.")
         validated = []
         for t in targets:
-            res = scope_engine.assert_allowed(t)
+            scope_engine.assert_allowed(t)
             validated.append(t.strip())
+        return validated
+
+    def _validate_passive_domain_targets(self, targets: List[str], scope_engine: ScopeEngine) -> List[str]:
+        """
+        Validate targets for 100% passive OSINT tools (subfinder, passive amass, gau).
+        Supports wildcard scope inputs (e.g. '*.example.com' or apex covered by '*.example.com')
+        without weakening fail-closed exclusions or SSRF controls.
+        """
+        if not targets:
+            raise ValueError("At least one target is required.")
+
+        passive_engine = ScopeEngine(
+            rules=scope_engine.rules,
+            authorization_valid_until=scope_engine.authorization_valid_until,
+            allow_private_lab=scope_engine.allow_private_lab,
+            resolve_dns=False,
+            allowed_lab_cidrs=scope_engine.allowed_lab_cidrs,
+        )
+        validated: List[str] = []
+        for raw in targets:
+            t = raw.strip()
+            if not t:
+                continue
+            if t.startswith("*."):
+                base = t[2:].strip().lstrip(".")
+                if not base or "." not in base:
+                    raise ScopeBlockedError(f"Invalid wildcard domain target: {t}")
+                # Reject if the base domain itself is explicitly excluded
+                base_check = passive_engine.validate(base)
+                if base_check.matched_rule and base_check.matched_rule.startswith("EXCLUDE"):
+                    raise ScopeBlockedError(base_check.reason)
+                passive_engine.assert_allowed(f"poleaxe-scope-probe.{base}")
+                validated.append(base)
+                continue
+
+            res = passive_engine.validate(t)
+            if res.allowed:
+                validated.append(t)
+                continue
+
+            # If apex domain was not directly matched (and NOT excluded/SSRF-blocked),
+            # allow passive discovery when an active wildcard rule '*.<apex>' covers its subdomains.
+            if res.matched_rule is None and res.normalized_host and "." in res.normalized_host:
+                probe = passive_engine.validate(f"poleaxe-scope-probe.{res.normalized_host}")
+                if probe.allowed and probe.matched_rule and probe.matched_rule.startswith("INCLUDE:wildcard:"):
+                    validated.append(t)
+                    continue
+
+            raise ScopeBlockedError(res.reason)
+        if not validated:
+            raise ValueError("At least one target is required.")
         return validated

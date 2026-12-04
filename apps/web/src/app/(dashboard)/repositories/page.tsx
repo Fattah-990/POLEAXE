@@ -72,14 +72,14 @@ export default function RepositoryCenterPage() {
               setPreview(null);
             }}
             className={`px-card p-5 cursor-pointer transition space-y-3 ${
-              selectedRepo === r.name ? "border-px-accent bg-px-elevated/80" : "hover:border-px-accent/40"
+              selectedRepo === r.name ? "border-px-accent ring-1 ring-px-accent/50 bg-px-elevated/80" : "hover:border-px-accent/40"
             }`}
           >
             <div className="flex items-center justify-between">
               <div className="font-semibold flex items-center gap-2">
                 <Database className="w-4 h-4 text-px-accent" /> {r.name}
               </div>
-              <span className={`text-[11px] font-mono px-2 py-0.5 rounded ${r.installed ? "bg-emerald-400/15 text-emerald-300" : "bg-amber-400/15 text-amber-300"}`}>
+              <span className={`text-[11px] font-mono px-2 py-0.5 rounded ${r.installed ? "bg-px-success/15 border border-px-success/35 text-px-success font-medium" : "bg-px-warning/15 border border-px-warning/35 text-px-warning font-medium"}`}>
                 {r.installed ? r.version : "Not Synced"}
               </span>
             </div>

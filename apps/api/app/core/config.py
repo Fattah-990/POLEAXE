@@ -1,8 +1,8 @@
 from __future__ import annotations
-import os
 import secrets
-from typing import List
-from pydantic_settings import BaseSettings
+from typing import Any, List
+from pydantic import AliasChoices, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 KNOWN_WEAK_PASSWORDS = {
@@ -16,11 +16,17 @@ KNOWN_WEAK_PASSWORDS = {
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
     APP_NAME: str = "POLEAXE Unified Offensive Security Workbench"
-    APP_VERSION: str = "1.0.2"
+    APP_VERSION: str = "1.0.6"
     API_V1_PREFIX: str = "/api/v1"
     ENVIRONMENT: str = "production"  # development, staging, production, testing
-    SECRET_KEY: str = os.environ.get("POLEAXE_SECRET_KEY", secrets.token_urlsafe(48))
+    SECRET_KEY: str = Field(
+        default="",
+        validation_alias=AliasChoices("SECRET_KEY", "POLEAXE_SECRET_KEY"),
+    )
+    EGRESS_CONTROL_SECRET: str = ""
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
 
     # Fail-secure session cookie defaults (use COOKIE_SECURE=false only for local HTTP dev)
@@ -57,6 +63,10 @@ class Settings(BaseSettings):
     ALLOW_PRIVATE_LAB: bool = False
     ALLOWED_LAB_CIDRS: str = ""
 
+    def model_post_init(self, __context: Any) -> None:
+        if not self.SECRET_KEY and self.ENVIRONMENT.lower() != "production":
+            object.__setattr__(self, "SECRET_KEY", secrets.token_urlsafe(48))
+
     def parsed_lab_cidrs(self) -> List[str]:
         return [c.strip() for c in self.ALLOWED_LAB_CIDRS.split(",") if c.strip()]
 
@@ -79,10 +89,6 @@ class Settings(BaseSettings):
                     "Insecure or example DEFAULT_ADMIN_PASSWORD detected in production. "
                     "Leave DEFAULT_ADMIN_PASSWORD empty for first-run bootstrap registration or set a unique >=12-char secret."
                 )
-
-    class Config:
-        env_file = ".env"
-        extra = "ignore"
 
 
 settings = Settings()

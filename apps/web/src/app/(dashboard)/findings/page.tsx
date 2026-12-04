@@ -1,52 +1,84 @@
 "use client";
-import React, { useEffect, useState } from "react";
-import { Plus, ShieldAlert } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, Plus, Search, ShieldAlert } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { ConfidenceBadge, SeverityBadge, StatusBadge } from "@/components/ui/Badges";
 
 const WORKFLOW_STATUSES = ["New", "Needs Review", "Confirmed", "False Positive", "Fixed", "Accepted Risk", "Retest Required"];
 
+const EMPTY_FORM = {
+  project_id: "",
+  title: "",
+  severity: "medium",
+  confidence: "high",
+  affected_asset: "",
+  endpoint: "",
+  cve: "",
+  cwe: "",
+  description: "",
+  impact: "",
+  reproduction_steps: "",
+  remediation: "",
+};
+
 export default function FindingsPage() {
   const [projects, setProjects] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
+  const [filterProjectId, setFilterProjectId] = useState("");
+  const [filterSeverity, setFilterSeverity] = useState("all");
+  const [filterStatus, setFilterStatus] = useState("all");
+  const [searchQuery, setSearchQuery] = useState("");
   const [showAdd, setShowAdd] = useState(false);
-  const [form, setForm] = useState({
-    project_id: "",
-    title: "",
-    severity: "medium",
-    confidence: "high",
-    affected_asset: "",
-    endpoint: "",
-    cve: "",
-    cwe: "",
-    description: "",
-    impact: "",
-    reproduction_steps: "",
-    remediation: "",
-  });
+  const [error, setError] = useState("");
+  const [form, setForm] = useState(EMPTY_FORM);
 
-  const load = async () => {
-    const [p, f] = await Promise.all([apiFetch("/projects"), apiFetch("/findings")]);
+  const load = async (projFilter = filterProjectId) => {
+    const fUrl = projFilter ? `/findings?project_id=${projFilter}` : "/findings";
+    const [p, f] = await Promise.all([apiFetch("/projects"), apiFetch(fUrl)]);
     setProjects(p);
     setFindings(f);
     if (p.length > 0 && !form.project_id) setForm((prev) => ({ ...prev, project_id: p[0].id }));
   };
 
   useEffect(() => {
-    load();
-  }, []);
+    load(filterProjectId).catch((e) => setError(e.message));
+  }, [filterProjectId]);
 
   const createFinding = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch(`/projects/${form.project_id}/findings`, { method: "POST", body: JSON.stringify(form) });
-    setShowAdd(false);
-    load();
+    setError("");
+    try {
+      await apiFetch(`/projects/${form.project_id}/findings`, { method: "POST", body: JSON.stringify(form) });
+      setShowAdd(false);
+      setForm((prev) => ({ ...EMPTY_FORM, project_id: prev.project_id }));
+      load();
+    } catch (err: any) {
+      setError(err.message);
+    }
   };
 
   const updateStatus = async (id: string, status: string) => {
-    await apiFetch(`/findings/${id}`, { method: "PATCH", body: JSON.stringify({ status }) });
-    load();
+    setError("");
+    try {
+      await apiFetch(`/findings/${id}`, { method: "PATCH", body: JSON.stringify({ status }) });
+      load();
+    } catch (err: any) {
+      setError(err.message);
+    }
   };
+
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return findings.filter((f) => {
+      if (filterSeverity !== "all" && (f.severity || "").toLowerCase() !== filterSeverity) return false;
+      if (filterStatus !== "all" && f.status !== filterStatus) return false;
+      if (q) {
+        const hay = `${f.title} ${f.affected_asset} ${f.endpoint} ${f.cve || ""} ${f.cwe || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [findings, filterSeverity, filterStatus, searchQuery]);
 
   return (
     <div className="space-y-6">
@@ -62,24 +94,63 @@ export default function FindingsPage() {
         </button>
       </div>
 
+      {/* Filter Bar */}
+      <div className="px-card p-4 flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="w-3.5 h-3.5 text-px-muted absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            className="px-input pl-8 text-xs py-1.5"
+            placeholder="Search findings by title, host, endpoint, CWE/CVE..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+        </div>
+        <select className="px-input w-auto pr-8 text-xs py-1.5" value={filterProjectId} onChange={(e) => setFilterProjectId(e.target.value)}>
+          <option value="">All Projects</option>
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>{p.name}</option>
+          ))}
+        </select>
+        <select className="px-input w-auto pr-8 text-xs py-1.5" value={filterSeverity} onChange={(e) => setFilterSeverity(e.target.value)}>
+          <option value="all">All Severities</option>
+          <option value="critical">Critical</option>
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+          <option value="info">Info</option>
+        </select>
+        <select className="px-input w-auto pr-8 text-xs py-1.5" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
+          <option value="all">All Statuses</option>
+          {WORKFLOW_STATUSES.map((st) => (
+            <option key={st} value={st}>{st}</option>
+          ))}
+        </select>
+      </div>
+
+      {error && (
+        <div className="p-3 rounded-lg bg-px-danger/15 border border-px-danger/40 text-xs text-px-danger flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" /> {error}
+        </div>
+      )}
+
       {showAdd && (
         <form onSubmit={createFinding} className="px-card p-6 space-y-4">
           <h2 className="font-semibold">Record Verified Finding</h2>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <select className="px-input" value={form.project_id} onChange={(e) => setForm({ ...form, project_id: e.target.value })}>
+            <select className="px-input pr-8" value={form.project_id} onChange={(e) => setForm({ ...form, project_id: e.target.value })}>
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>{p.name}</option>
               ))}
             </select>
             <input className="px-input md:col-span-2" required placeholder="Finding Title (e.g., Reflected XSS on /search)" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
-            <select className="px-input" value={form.severity} onChange={(e) => setForm({ ...form, severity: e.target.value })}>
+            <select className="px-input pr-8" value={form.severity} onChange={(e) => setForm({ ...form, severity: e.target.value })}>
               <option value="critical">Critical</option>
               <option value="high">High</option>
               <option value="medium">Medium</option>
               <option value="low">Low</option>
               <option value="info">Info</option>
             </select>
-            <select className="px-input" value={form.confidence} onChange={(e) => setForm({ ...form, confidence: e.target.value })}>
+            <select className="px-input pr-8" value={form.confidence} onChange={(e) => setForm({ ...form, confidence: e.target.value })}>
               <option value="high">High Confidence</option>
               <option value="medium">Medium Confidence</option>
               <option value="low">Low Confidence</option>
@@ -99,7 +170,7 @@ export default function FindingsPage() {
         </form>
       )}
 
-      {findings.length === 0 ? (
+      {filtered.length === 0 ? (
         <div className="px-card p-12 text-center space-y-2">
           <ShieldAlert className="w-10 h-10 text-px-muted mx-auto" />
           <div className="font-semibold">No Findings Recorded Yet</div>
@@ -107,7 +178,7 @@ export default function FindingsPage() {
         </div>
       ) : (
         <div className="space-y-3">
-          {findings.map((f) => (
+          {filtered.map((f) => (
             <div key={f.id} className="px-card p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
@@ -120,7 +191,7 @@ export default function FindingsPage() {
                 <div className="flex items-center gap-2">
                   <StatusBadge status={f.status} />
                   <select
-                    className="px-input py-1 text-xs w-40"
+                    className="px-input py-1 pr-8 text-xs w-40"
                     value={f.status}
                     onChange={(e) => updateStatus(f.id, e.target.value)}
                   >

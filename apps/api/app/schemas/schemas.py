@@ -67,6 +67,24 @@ class MfaDisableRequest(BaseModel):
     code: str = Field(min_length=6, max_length=12)
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1)
+    new_password: str = Field(min_length=12, max_length=128)
+
+
+class ScopeHackerOneImportRequest(BaseModel):
+    program_name: str = Field(default="Bug Bounty Program", max_length=160)
+    csv_text: str = Field(min_length=5)
+    proxy_json_text: Optional[str] = None
+    apply: bool = True
+
+
+class AuthProfileCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    headers: Dict[str, str] = Field(..., min_length=1)
+    ttl_hours: int = Field(default=24, ge=1, le=720)
+
+
 class UserOut(BaseModel):
     id: str
     email: str
@@ -189,6 +207,7 @@ class ValidationReplayRequest(BaseModel):
     save_as_evidence: bool = False
     finding_id: Optional[str] = None
     evidence_title: str = ""
+    auth_profile_id: Optional[str] = None
 
 
 class ReportCreateRequest(BaseModel):

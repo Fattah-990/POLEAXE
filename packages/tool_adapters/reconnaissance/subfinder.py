@@ -59,7 +59,7 @@ class SubfinderAdapter(ToolAdapter):
         scope_engine: ScopeEngine,
         explicit_approval: bool = False,
     ) -> Dict[str, Any]:
-        self._validate_all_targets(targets, scope_engine)
+        self._validate_passive_domain_targets(targets, scope_engine)
         preset_name = config.get("preset", self.default_preset)
         preset = self.get_presets().get(preset_name, self.get_presets()[self.default_preset])
 
@@ -85,7 +85,7 @@ class SubfinderAdapter(ToolAdapter):
         targets_file = os.path.join(work_dir, "targets.txt")
         with open(targets_file, "w", encoding="utf-8") as f:
             for t in targets:
-                clean = t.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
+                clean = t.strip().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].lstrip("*.")
                 f.write(clean + "\n")
 
         argv = [

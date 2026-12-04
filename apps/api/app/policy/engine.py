@@ -62,7 +62,7 @@ class PolicyEngine:
                 tool_key=plugin.tool_key,
                 risk_class=cap.risk_class,
                 verdict="denied",
-                reason="Pelanggaran invarians: platform guardrails wajib aktif pada semua mode",
+                reason="Invariant violation: platform guardrails must remain active across all engagement modes",
             )
 
         if plugin.status != PluginStageStatus.APPROVED:
@@ -71,7 +71,7 @@ class PolicyEngine:
                 tool_key=plugin.tool_key,
                 risk_class=cap.risk_class,
                 verdict="denied",
-                reason=f"Plugin '{plugin.tool_key}' belum berstatus APPROVED (status={plugin.status.value})",
+                reason=f"Plugin '{plugin.tool_key}' is not APPROVED (status={plugin.status.value})",
             )
 
         if plugin.trust_tier.value == "experimental" and cap.name not in policy.approved_run_capabilities:
@@ -80,7 +80,7 @@ class PolicyEngine:
                 tool_key=plugin.tool_key,
                 risk_class=cap.risk_class,
                 verdict="requires_approval",
-                reason="Plugin tier 'experimental' membutuhkan persetujuan eksplisit per-eksekusi",
+                reason="Plugin tier 'experimental' requires explicit per-run approval",
             )
 
         mode = policy.mode
@@ -93,14 +93,14 @@ class PolicyEngine:
                     tool_key=plugin.tool_key,
                     risk_class=rc,
                     verdict="allowed",
-                    reason="Diizinkan pada mode compliance_safe (passive / low-impact)",
+                    reason="Allowed in compliance_safe mode (passive / low-impact)",
                 )
             return CapabilityDecision(
                 capability=cap.name,
                 tool_key=plugin.tool_key,
                 risk_class=rc,
                 verdict="denied",
-                reason=f"Risk class '{rc.value}' dilarang pada mode compliance_safe",
+                reason=f"Risk class '{rc.value}' is denied in compliance_safe mode",
             )
 
         if mode == EngagementMode.BUG_BOUNTY_PENTEST:
@@ -110,7 +110,7 @@ class PolicyEngine:
                     tool_key=plugin.tool_key,
                     risk_class=rc,
                     verdict="allowed",
-                    reason="Diizinkan otomatis pada bug_bounty_pentest",
+                    reason="Automatically allowed in bug_bounty_pentest mode",
                 )
             if rc == RiskClass.ACTIVE:
                 if cap.name in policy.approved_active_capabilities or cap.name in policy.approved_run_capabilities:
@@ -119,14 +119,14 @@ class PolicyEngine:
                         tool_key=plugin.tool_key,
                         risk_class=rc,
                         verdict="allowed",
-                        reason="Capability active telah disetujui dalam preset proyek",
+                        reason="Active capability pre-approved in project preset",
                     )
                 return CapabilityDecision(
                     capability=cap.name,
                     tool_key=plugin.tool_key,
                     risk_class=rc,
                     verdict="requires_approval",
-                    reason="Capability active membutuhkan persetujuan preset proyek atau per-run",
+                    reason="Active capability requires project preset or per-run approval",
                 )
             if cap.name in policy.approved_run_capabilities:
                 return CapabilityDecision(
@@ -134,14 +134,14 @@ class PolicyEngine:
                     tool_key=plugin.tool_key,
                     risk_class=rc,
                     verdict="allowed",
-                    reason="Validasi terkontrol disetujui secara eksplisit untuk eksekusi ini",
+                    reason="Controlled validation explicitly approved for this run",
                 )
             return CapabilityDecision(
                 capability=cap.name,
                 tool_key=plugin.tool_key,
                 risk_class=rc,
                 verdict="requires_approval",
-                reason="Validasi berisiko tinggi (RCE/SQLi/fuzz aktif) wajib human approval per-run",
+                reason="High-risk controlled validation requires explicit human approval per run",
             )
 
         if not (policy.explicit_lab_authorization and policy.mfa_verified):
@@ -150,7 +150,7 @@ class PolicyEngine:
                 tool_key=plugin.tool_key,
                 risk_class=rc,
                 verdict="denied",
-                reason="Mode full_lab_redteam mewajibkan explicit_lab_authorization dan mfa_verified",
+                reason="Mode full_lab_redteam requires explicit_lab_authorization and mfa_verified",
             )
 
         if rc == RiskClass.CONTROLLED_VALIDATION and cap.name not in policy.approved_run_capabilities:
@@ -159,7 +159,7 @@ class PolicyEngine:
                 tool_key=plugin.tool_key,
                 risk_class=rc,
                 verdict="requires_approval",
-                reason="Validasi terkontrol tetap membutuhkan approval eksplisit sebelum eksekusi",
+                reason="Controlled validation still requires explicit human approval prior to execution",
             )
 
         return CapabilityDecision(
@@ -167,7 +167,7 @@ class PolicyEngine:
             tool_key=plugin.tool_key,
             risk_class=rc,
             verdict="allowed",
-            reason="Diizinkan pada full_lab_redteam (platform guardrails tetap aktif)",
+            reason="Allowed in full_lab_redteam mode (platform guardrails enforced)",
         )
 
     def preview_plan(

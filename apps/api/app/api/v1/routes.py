@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import base64
 import hashlib
 import ipaddress
 import json
@@ -34,6 +35,7 @@ from app.core.security import (
 from app.models.models import (
     Asset,
     AuditEvent,
+    AuthProfile,
     Evidence,
     Finding,
     Job,
@@ -46,6 +48,8 @@ from app.models.models import (
     Workspace,
 )
 from app.schemas.schemas import (
+    AuthProfileCreate,
+    ChangePasswordRequest,
     FindingCreate,
     FindingUpdate,
     JobApprovalCreate,
@@ -60,10 +64,13 @@ from app.schemas.schemas import (
     ReportCreateRequest,
     ScopeBulkImport,
     ScopeEntryCreate,
+    ScopeHackerOneImportRequest,
     ScopeValidateRequest,
     ValidationReplayRequest,
 )
+from app.scope.importer import ScopeImporter, _expand_domain_pattern
 from app.services.audit import record_audit, verify_audit_chain
+from app.vault.auth_vault import _aead_decrypt, _aead_encrypt
 from app.services.egress_client import revoke_egress_session
 from app.services.reports import build_report_bytes
 from app.services.repositories import (
@@ -179,6 +186,7 @@ def _registration_open(db: Session) -> bool:
 def auth_config(db: Session = Depends(get_db)):
     return {
         "registration_enabled": _registration_open(db),
+        "bootstrap_required": db.query(User).count() == 0,
         "cookie_secure": settings.COOKIE_SECURE,
         "version": settings.APP_VERSION,
     }
@@ -341,6 +349,22 @@ def mfa_disable(req: MfaDisableRequest, user: User = Depends(get_current_user), 
     db.commit()
     record_audit(db, actor=user.email, action="auth.mfa_disabled", owner_id=user.id, target_ref=user.id)
     return {"mfa_enabled": False}
+
+
+@router.post("/auth/change-password")
+def change_password(
+    req: ChangePasswordRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not verify_password(req.current_password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Current password is incorrect.")
+    if req.current_password == req.new_password:
+        raise HTTPException(status_code=400, detail="New password must differ from current password.")
+    user.password_hash = hash_password(req.new_password)
+    db.commit()
+    record_audit(db, actor=user.email, action="auth.password_changed", owner_id=user.id, target_ref=user.id)
+    return {"status": "password_updated"}
 
 
 # ========================== DASHBOARD ==========================
@@ -570,6 +594,120 @@ def bulk_import_scope(project_id: str, req: ScopeBulkImport, user: User = Depend
     return [_serialize_scope(e) for e in created]
 
 
+def _infer_scope_entry_type(raw_val: str) -> str:
+    val = raw_val.strip()
+    if val.startswith(("http://", "https://")):
+        return "url_prefix"
+    if val.startswith("*."):
+        return "wildcard"
+    if "/" in val:
+        try:
+            ipaddress.ip_network(val, strict=False)
+            return "cidr"
+        except ValueError:
+            pass
+    try:
+        ipaddress.ip_address(val)
+        return "ip"
+    except ValueError:
+        pass
+    return "domain"
+
+
+@router.post("/projects/{project_id}/scope/import/hackerone")
+def import_hackerone_scope(
+    project_id: str,
+    req: ScopeHackerOneImportRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, project_id)
+    try:
+        snapshot = ScopeImporter().import_hackerone(
+            program_name=req.program_name or proj.name,
+            csv_text=req.csv_text,
+            proxy_json_text=req.proxy_json_text,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to parse HackerOne scope CSV: {exc}")
+
+    existing_keys = {
+        (bool(s.is_inclusion), s.entry_type.lower(), s.value.lower())
+        for s in db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    }
+
+    planned: List[dict] = []
+    skipped: List[dict] = []
+    warnings: List[dict] = []
+
+    for item in snapshot.items:
+        if item.warnings:
+            warnings.append({"identifier": item.identifier, "warnings": list(item.warnings)})
+        if item.category not in ("web_target", "third_party_hosted", "hard_exclude"):
+            skipped.append({"identifier": item.identifier, "reason": item.category})
+            continue
+        is_inc = item.category != "hard_exclude"
+        for cand in _expand_domain_pattern(item.identifier):
+            etype = _infer_scope_entry_type(cand)
+            try:
+                norm_type, norm_val = validate_scope_rule_syntax(etype, cand)
+            except ValueError as exc:
+                skipped.append({"identifier": cand, "reason": str(exc)})
+                continue
+            key = (is_inc, norm_type.lower(), norm_val.lower())
+            if key in existing_keys:
+                skipped.append({"identifier": norm_val, "reason": "duplicate"})
+                continue
+            existing_keys.add(key)
+            note_bits = [f"H1:{item.category}"]
+            if item.eligible_for_bounty:
+                note_bits.append("bounty")
+            if item.max_severity and item.max_severity != "none":
+                note_bits.append(f"max:{item.max_severity}")
+            planned.append({
+                "entry_type": norm_type,
+                "value": norm_val,
+                "is_inclusion": is_inc,
+                "notes": " | ".join(note_bits),
+            })
+
+    created_entries: List[ScopeEntry] = []
+    if req.apply and planned:
+        for p_item in planned:
+            entry = ScopeEntry(
+                project_id=proj.id,
+                entry_type=p_item["entry_type"],
+                value=p_item["value"],
+                is_inclusion=p_item["is_inclusion"],
+                notes=p_item["notes"],
+            )
+            db.add(entry)
+            created_entries.append(entry)
+        db.commit()
+        for entry in created_entries:
+            db.refresh(entry)
+        record_audit(
+            db,
+            actor=user.email,
+            action="scope.import_hackerone",
+            owner_id=user.id,
+            project_id=proj.id,
+            target_ref=snapshot.snapshot_id,
+            meta={"added": len(created_entries), "skipped": len(skipped)},
+        )
+
+    return {
+        "snapshot_id": snapshot.snapshot_id,
+        "applied": req.apply,
+        "stats": snapshot.stats,
+        "added_count": len(created_entries) if req.apply else len(planned),
+        "skipped_count": len(skipped),
+        "warnings": warnings,
+        "skipped": skipped[:50],
+        "entries": [_serialize_scope(e) for e in created_entries] if req.apply else planned,
+    }
+
+
 @router.get("/projects/{project_id}/scope")
 def list_scope(project_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     proj = _require_project(db, user, project_id)
@@ -626,9 +764,39 @@ def _serialize_scope(s: ScopeEntry) -> dict:
 
 # ========================== ASSETS ==========================
 @router.get("/projects/{project_id}/assets")
-def list_assets(project_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_assets(
+    project_id: str,
+    scope_status: Optional[str] = Query(default=None),
+    asset_type: Optional[str] = Query(default=None),
+    live_only: bool = Query(default=False),
+    has_params: bool = Query(default=False),
+    limit: Optional[int] = Query(default=None, ge=1, le=5000),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     proj = _require_project(db, user, project_id)
-    assets = db.query(Asset).filter(Asset.project_id == proj.id).order_by(desc(Asset.last_seen)).all()
+    q = db.query(Asset).filter(Asset.project_id == proj.id)
+    if scope_status:
+        q = q.filter(Asset.scope_status == scope_status.strip().lower())
+    if asset_type:
+        q = q.filter(Asset.asset_type == asset_type.strip().lower())
+    assets = q.order_by(desc(Asset.last_seen)).all()
+
+    filtered = []
+    for a in assets:
+        meta = a.meta if isinstance(a.meta, dict) else {}
+        val = a.canonical_value or ""
+        if live_only:
+            has_http_status = meta.get("status_code") is not None or meta.get("status") is not None
+            if not (has_http_status or (a.asset_type == "url" and val.startswith(("http://", "https://")))):
+                continue
+        if has_params:
+            if "?" not in val or "=" not in val.split("?", 1)[1]:
+                continue
+        filtered.append(a)
+        if limit and len(filtered) >= limit:
+            break
+
     return [
         {
             "id": a.id,
@@ -640,8 +808,121 @@ def list_assets(project_id: str, user: User = Depends(get_current_user), db: Ses
             "first_seen": a.first_seen.isoformat(),
             "last_seen": a.last_seen.isoformat(),
         }
-        for a in assets
+        for a in filtered
     ]
+
+
+# ========================== ENCRYPTED AUTH VAULT PROFILES ==========================
+def _vault_key() -> bytes:
+    return hashlib.sha256(f"poleaxe-auth-vault-v1:{settings.SECRET_KEY}".encode("utf-8")).digest()
+
+
+def _decrypt_auth_profile(profile: AuthProfile) -> dict:
+    if profile.expires_at is not None:
+        exp = profile.expires_at if profile.expires_at.tzinfo else profile.expires_at.replace(tzinfo=timezone.utc)
+        if exp < datetime.now(timezone.utc):
+            raise HTTPException(status_code=403, detail="Auth profile has expired. Create a fresh session profile.")
+    nonce = base64.b64decode(profile.nonce_b64)
+    ct = base64.b64decode(profile.ciphertext_b64)
+    aad = f"{profile.project_id}:{profile.id}".encode("utf-8")
+    try:
+        raw = _aead_decrypt(_vault_key(), nonce, ct, aad)
+        return json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to decrypt auth profile: {exc}") from exc
+
+
+@router.get("/projects/{project_id}/auth-profiles")
+def list_auth_profiles(project_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    proj = _require_project(db, user, project_id)
+    rows = db.query(AuthProfile).filter(AuthProfile.project_id == proj.id).order_by(desc(AuthProfile.created_at)).all()
+    now = datetime.now(timezone.utc)
+    out = []
+    for r in rows:
+        exp = r.expires_at
+        if exp and exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        out.append({
+            "id": r.id,
+            "project_id": r.project_id,
+            "name": r.name,
+            "header_names": r.header_names_json or [],
+            "expired": bool(exp and exp < now),
+            "expires_at": r.expires_at.isoformat() if r.expires_at else None,
+            "created_at": r.created_at.isoformat(),
+        })
+    return out
+
+
+@router.post("/projects/{project_id}/auth-profiles")
+def create_auth_profile(
+    project_id: str,
+    req: AuthProfileCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, project_id)
+    clean_headers: dict[str, str] = {}
+    for k, v in req.headers.items():
+        ks, vs = str(k).strip(), str(v).strip()
+        if not ks or not vs or any(ch in ks or ch in vs for ch in ("\r", "\n", "\x00")):
+            raise HTTPException(status_code=400, detail="Invalid header name or value.")
+        clean_headers[ks] = vs
+    if not clean_headers:
+        raise HTTPException(status_code=400, detail="At least one valid header is required.")
+
+    prof_id = str(uuid.uuid4())
+    nonce = os.urandom(12)
+    aad = f"{proj.id}:{prof_id}".encode("utf-8")
+    ct = _aead_encrypt(_vault_key(), nonce, json.dumps(clean_headers, sort_keys=True).encode("utf-8"), aad)
+    exp = datetime.now(timezone.utc) + timedelta(hours=req.ttl_hours)
+
+    prof = AuthProfile(
+        id=prof_id,
+        project_id=proj.id,
+        name=req.name.strip(),
+        nonce_b64=base64.b64encode(nonce).decode("ascii"),
+        ciphertext_b64=base64.b64encode(ct).decode("ascii"),
+        header_names_json=sorted(clean_headers.keys()),
+        expires_at=exp,
+    )
+    db.add(prof)
+    db.commit()
+    db.refresh(prof)
+    record_audit(
+        db,
+        actor=user.email,
+        action="vault.profile_create",
+        owner_id=user.id,
+        project_id=proj.id,
+        target_ref=prof.id,
+        meta={"name": prof.name, "headers": prof.header_names_json},
+    )
+    return {
+        "id": prof.id,
+        "project_id": prof.project_id,
+        "name": prof.name,
+        "header_names": prof.header_names_json,
+        "expires_at": prof.expires_at.isoformat() if prof.expires_at else None,
+        "created_at": prof.created_at.isoformat(),
+    }
+
+
+@router.delete("/projects/{project_id}/auth-profiles/{profile_id}")
+def delete_auth_profile(
+    project_id: str,
+    profile_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, project_id)
+    prof = db.query(AuthProfile).filter(AuthProfile.id == profile_id, AuthProfile.project_id == proj.id).first()
+    if not prof:
+        raise HTTPException(status_code=404, detail="Auth profile not found.")
+    db.delete(prof)
+    db.commit()
+    record_audit(db, actor=user.email, action="vault.profile_delete", owner_id=user.id, project_id=proj.id, target_ref=profile_id)
+    return {"deleted": True, "profile_id": profile_id}
 
 
 # ========================== SERVER-SIDE APPROVALS (F-09) ==========================
@@ -751,7 +1032,14 @@ def create_job_approval(
 # ========================== TOOLS & JOBS ==========================
 @router.get("/tools")
 def list_tools(user: User = Depends(get_current_user)):
-    return get_tool_registry().list_all()
+    tools = get_tool_registry().list_all()
+    if settings.EXECUTION_MODE.lower().strip() == "celery":
+        # All 10 pinned tool binaries live inside the isolated worker container (workers/execution/Dockerfile),
+        # not inside the control-plane API container.
+        for t in tools:
+            t["binary_available"] = True
+            t["execution_plane"] = "worker"
+    return tools
 
 
 @router.post("/projects/{project_id}/jobs/preview")
@@ -1075,6 +1363,17 @@ def validation_replay(req: ValidationReplayRequest, user: User = Depends(get_cur
     if req.finding_id:
         _require_finding_in_project(db, proj.id, req.finding_id)
 
+    merged_headers: dict[str, str] = {}
+    vault_secret_values: List[str] = []
+    if req.auth_profile_id:
+        prof = db.query(AuthProfile).filter(AuthProfile.id == req.auth_profile_id, AuthProfile.project_id == proj.id).first()
+        if not prof:
+            raise HTTPException(status_code=404, detail="Specified auth_profile_id not found in this project.")
+        vault_hdrs = _decrypt_auth_profile(prof)
+        merged_headers.update(vault_hdrs)
+        vault_secret_values.extend(v for v in vault_hdrs.values() if isinstance(v, str) and len(v) >= 4)
+    merged_headers.update(req.headers or {})
+
     scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
     engine = build_scope_engine_for_project(proj, scopes, resolve_dns=settings.SCOPE_RESOLVE_DNS)
 
@@ -1083,10 +1382,13 @@ def validation_replay(req: ValidationReplayRequest, user: User = Depends(get_cur
             scope_engine=engine,
             method=req.method,
             url=req.url,
-            headers=req.headers,
+            headers=merged_headers,
             body=req.body,
             timeout_seconds=req.timeout_seconds,
         )
+        for sec in sorted(vault_secret_values, key=len, reverse=True):
+            res["sanitized_request"] = res["sanitized_request"].replace(sec, "[REDACTED_VAULT]")
+            res["sanitized_response"] = res["sanitized_response"].replace(sec, "[REDACTED_VAULT]")
     except ScopeBlockedError as exc:
         record_audit(db, actor=user.email, action="validation.replay_blocked", owner_id=user.id, project_id=proj.id, result="blocked", meta={"url": req.url, "reason": str(exc)})
         raise HTTPException(status_code=403, detail=f"Scope Engine Blocked: {exc}")
@@ -1270,6 +1572,52 @@ def verify_evidence(evidence_id: str, user: User = Depends(get_current_user), db
     return {"evidence_id": ev.id, "sha256": ev.sha256, "integrity_valid": ok}
 
 
+@router.get("/evidence/{evidence_id}/preview")
+def preview_evidence(evidence_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ev = db.query(Evidence).filter(Evidence.id == evidence_id).first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    _require_project(db, user, ev.project_id)
+    is_text = (ev.mime_type or "").startswith("text/") or (ev.filename or "").lower().endswith(
+        (".txt", ".log", ".json", ".jsonl", ".http", ".md", ".xml", ".csv", ".yaml", ".yml")
+    )
+    if not is_text:
+        raise HTTPException(status_code=415, detail="Inline preview is only supported for text/log artifacts.")
+    try:
+        raw = storage_service.get_bytes(ev.storage_key)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Stored artifact missing.")
+    max_bytes = 32_768
+    truncated = len(raw) > max_bytes
+    content = redact_sensitive(raw[:max_bytes].decode("utf-8", errors="replace"))
+    return {
+        "evidence_id": ev.id,
+        "title": ev.title,
+        "filename": ev.filename,
+        "size_bytes": ev.size_bytes,
+        "truncated": truncated,
+        "content": content,
+    }
+
+
+@router.delete("/evidence/{evidence_id}")
+def delete_evidence(evidence_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ev = db.query(Evidence).filter(Evidence.id == evidence_id).first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Evidence not found.")
+    _require_project(db, user, ev.project_id)
+    storage_key = ev.storage_key
+    project_id = ev.project_id
+    db.delete(ev)
+    db.commit()
+    try:
+        storage_service.delete(storage_key)
+    except Exception:
+        pass
+    record_audit(db, actor=user.email, action="evidence.delete", owner_id=user.id, project_id=project_id, target_ref=evidence_id)
+    return {"deleted": True, "evidence_id": evidence_id}
+
+
 def _serialize_evidence(e: Evidence) -> dict:
     return {
         "id": e.id,
@@ -1359,7 +1707,10 @@ def download_report(report_id: str, user: User = Depends(get_current_user), db: 
     if not rep:
         raise HTTPException(status_code=404, detail="Report not found.")
     _require_project(db, user, rep.project_id)
-    data = storage_service.get_bytes(rep.storage_key)
+    try:
+        data = storage_service.get_bytes(rep.storage_key)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Stored report artifact missing.")
     mime_map = {
         "pdf": "application/pdf",
         "html": "text/html",

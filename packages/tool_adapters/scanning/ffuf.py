@@ -1,6 +1,9 @@
 from __future__ import annotations
 import json
 import os
+import re
+
+EXTENSIONS_RE = re.compile(r"^[A-Za-z0-9.,_-]{0,64}$")
 from pathlib import Path
 from typing import Any, Dict, List
 from packages.scope_engine.engine import ScopeEngine
@@ -34,6 +37,8 @@ class FfufAdapter(ToolAdapter):
                 "rate_limit": 15,
                 "threads": 5,
                 "match_codes": "200,204,301,302,307,401,403",
+                "auto_calibrate": True,
+                "extensions": "",
                 "timeout_seconds": 240,
             }
         }
@@ -51,6 +56,8 @@ class FfufAdapter(ToolAdapter):
                 {"name": "rate_limit", "label": "Rate Limit (req/sec)", "type": "number", "min": 1, "max": 40, "default": 15},
                 {"name": "threads", "label": "Threads", "type": "number", "min": 1, "max": 10, "default": 5},
                 {"name": "match_codes", "label": "Match HTTP Status Codes", "type": "text", "default": "200,204,301,302,307,401,403"},
+                {"name": "auto_calibrate", "label": "Auto-Calibrate False Positives (-ac)", "type": "boolean", "default": True},
+                {"name": "extensions", "label": "File Extensions (Optional, e.g. .php,.json,.bak,.env)", "type": "text", "default": ""},
                 {"name": "custom_headers", "label": "Custom RoE Headers (Optional, e.g. X-Bug-Bounty: handle;; Cookie: ...)", "type": "text", "default": ""},
             ]
         }
@@ -83,6 +90,10 @@ class FfufAdapter(ToolAdapter):
             if not code.isdigit() or not (100 <= int(code) <= 599):
                 raise ValueError(f"Invalid HTTP status code: {code}")
 
+        auto_calibrate = bool(config.get("auto_calibrate", preset.get("auto_calibrate", True)))
+        extensions = str(config.get("extensions", preset.get("extensions", ""))).replace(" ", "")
+        if extensions and not EXTENSIONS_RE.match(extensions):
+            raise ValueError("Invalid extensions format (use comma-separated values like .php,.json,.bak).")
         custom_headers = parse_custom_headers(config.get("custom_headers", ""))
 
         return {
@@ -90,6 +101,8 @@ class FfufAdapter(ToolAdapter):
             "rate_limit": rate_limit,
             "threads": threads,
             "match_codes": match_codes,
+            "auto_calibrate": auto_calibrate,
+            "extensions": extensions,
             "custom_headers": custom_headers,
             "timeout_seconds": preset["timeout_seconds"],
         }
@@ -119,6 +132,10 @@ class FfufAdapter(ToolAdapter):
             "-of", "json",
             "-s",
         ]
+        if validated_config.get("auto_calibrate", True):
+            argv.append("-ac")
+        if validated_config.get("extensions"):
+            argv.extend(["-e", validated_config["extensions"]])
         for hdr in validated_config.get("custom_headers", []):
             argv.extend(["-H", hdr])
         return argv
@@ -141,6 +158,7 @@ class FfufAdapter(ToolAdapter):
                                 confidence="high",
                                 metadata={
                                     "status": r.get("status"),
+                                    "status_code": r.get("status"),
                                     "length": r.get("length"),
                                     "words": r.get("words"),
                                 },

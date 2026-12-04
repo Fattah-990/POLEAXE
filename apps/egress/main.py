@@ -16,7 +16,12 @@ async def _serve() -> None:
     registry = EgressSessionRegistry()
     engine = EgressPolicyEngine(registry=registry)
     proxy = EgressForwardProxy(policy_engine=engine)
-    control_app = create_egress_control_app(registry=registry, proxy=proxy)
+    control_secret = os.environ.get("EGRESS_CONTROL_SECRET", "").strip() or None
+    control_app = create_egress_control_app(
+        registry=registry,
+        proxy=proxy,
+        control_secret=control_secret,
+    )
 
     @control_app.get("/internal/health")
     def health():

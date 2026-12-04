@@ -3,7 +3,11 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
-from sqlalchemy import asc, desc
+import threading
+from sqlalchemy import asc, desc, text
+
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_PG_ADVISORY_KEY = 7461829301
 from sqlalchemy.orm import Session
 from app.models.models import AuditEvent, new_uuid
 from packages.tool_adapters.base import redact_sensitive
@@ -52,41 +56,46 @@ def record_audit(
         safe_meta[k] = redact_sensitive(v) if isinstance(v, str) else v
 
     safe_target = redact_sensitive(target_ref)
-    last_ev = db.query(AuditEvent).order_by(desc(AuditEvent.timestamp), desc(AuditEvent.id)).first()
-    prev_hash = last_ev.event_hash if (last_ev and last_ev.event_hash) else "GENESIS"
+    with _AUDIT_LOCK:
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _AUDIT_PG_ADVISORY_KEY})
 
-    event_id = new_uuid()
-    now_dt = datetime.now(timezone.utc)
-    ts_iso = now_dt.isoformat()
-    ev_hash = compute_audit_event_hash(
-        prev_hash=prev_hash,
-        event_id=event_id,
-        timestamp_iso=ts_iso,
-        actor=actor,
-        action=action,
-        owner_id=owner_id,
-        project_id=project_id,
-        target_ref=safe_target,
-        result=result,
-        meta=safe_meta,
-    )
+        last_ev = db.query(AuditEvent).order_by(desc(AuditEvent.timestamp), desc(AuditEvent.id)).first()
+        prev_hash = last_ev.event_hash if (last_ev and last_ev.event_hash) else "GENESIS"
 
-    ev = AuditEvent(
-        id=event_id,
-        owner_id=owner_id,
-        project_id=project_id,
-        actor=actor,
-        action=action,
-        target_ref=safe_target,
-        result=result,
-        meta=safe_meta,
-        prev_hash=prev_hash,
-        event_hash=ev_hash,
-        timestamp=now_dt,
-    )
-    db.add(ev)
-    db.commit()
-    return ev
+        event_id = new_uuid()
+        now_dt = datetime.now(timezone.utc)
+        ts_iso = now_dt.isoformat()
+        ev_hash = compute_audit_event_hash(
+            prev_hash=prev_hash,
+            event_id=event_id,
+            timestamp_iso=ts_iso,
+            actor=actor,
+            action=action,
+            owner_id=owner_id,
+            project_id=project_id,
+            target_ref=safe_target,
+            result=result,
+            meta=safe_meta,
+        )
+
+        ev = AuditEvent(
+            id=event_id,
+            owner_id=owner_id,
+            project_id=project_id,
+            actor=actor,
+            action=action,
+            target_ref=safe_target,
+            result=result,
+            meta=safe_meta,
+            prev_hash=prev_hash,
+            event_hash=ev_hash,
+            timestamp=now_dt,
+        )
+        db.add(ev)
+        db.commit()
+        return ev
 
 
 def verify_audit_chain(db: Session) -> Dict[str, Any]:

@@ -1,8 +1,8 @@
 "use client";
 import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, CheckCircle2, Eye, Play, ShieldAlert, Terminal } from "lucide-react";
-import { apiFetch } from "@/lib/api";
+import { AlertTriangle, CheckCircle2, Database, Eye, Play, ShieldAlert, Terminal, Trash2 } from "lucide-react";
+import { apiFetch, listProjectAssets } from "@/lib/api";
 
 interface ToolDef {
   tool_key: string;
@@ -10,6 +10,7 @@ interface ToolDef {
   category: string;
   binary_name: string;
   binary_available: boolean;
+  adapter_version?: string;
   risk_class: string;
   requires_explicit_approval: boolean;
   description: string;
@@ -19,6 +20,9 @@ interface ToolDef {
   presets: Record<string, any>;
   schema: { fields: Array<any> };
 }
+
+const PASSIVE_WILDCARD_TOOLS = new Set(["subfinder", "amass", "gau"]);
+const PARAM_VALIDATION_TOOLS = new Set(["sqlmap_limited", "dalfox"]);
 
 export default function ToolRunnerPanel({ category }: { category: "reconnaissance" | "scanning" | "validation" }) {
   const router = useRouter();
@@ -30,11 +34,15 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
   const [targetsText, setTargetsText] = useState<string>("");
   const [config, setConfig] = useState<Record<string, any>>({});
   const [explicitApproval, setExplicitApproval] = useState<boolean>(false);
-  const [approvalJustification, setApprovalJustification] = useState<string>("Authorized non-destructive validation per project Rules of Engagement.");
+  const [approvalJustification, setApprovalJustification] = useState<string>(
+    "Authorized non-destructive validation per project Rules of Engagement."
+  );
   const [approvalId, setApprovalId] = useState<string>("");
   const [previewCmd, setPreviewCmd] = useState<string>("");
   const [error, setError] = useState<string>("");
+  const [feedMsg, setFeedMsg] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(false);
+  const [feeding, setFeeding] = useState<boolean>(false);
   const [scopes, setScopes] = useState<any[]>([]);
 
   useEffect(() => {
@@ -53,8 +61,9 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
       .then((s) => {
         setScopes(s);
         const firstInc = s.find((x: any) => x.is_inclusion);
-        if (firstInc && !targetsText) {
-          setTargetsText(firstInc.value.replace(/^\*\./, ""));
+        if (firstInc && !targetsText && selectedTool && !PARAM_VALIDATION_TOOLS.has(selectedTool.tool_key)) {
+          const isPassive = PASSIVE_WILDCARD_TOOLS.has(selectedTool.tool_key);
+          setTargetsText(isPassive ? firstInc.value : firstInc.value.replace(/^\*\./, ""));
         }
       })
       .catch(() => {});
@@ -70,6 +79,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
     setConfig(defaults);
     setPreviewCmd("");
     setError("");
+    setFeedMsg("");
     setExplicitApproval(false);
     setApprovalId("");
   };
@@ -79,6 +89,42 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
       .split(/\r?\n|,/)
       .map((s) => s.trim())
       .filter(Boolean);
+
+  const loadAssetsIntoTargets = async (mode: "live" | "params" | "subdomains") => {
+    if (!projectId || !selectedTool) return;
+    setFeeding(true);
+    setError("");
+    setFeedMsg("");
+    try {
+      const isSingleTarget = ["ffuf", "gau", "dalfox", "sqlmap_limited"].includes(selectedTool.tool_key);
+      const limit = isSingleTarget ? 1 : mode === "live" ? 100 : 200;
+      const rows = await listProjectAssets(projectId, {
+        scope_status: "in_scope",
+        ...(mode === "live" ? { live_only: true } : {}),
+        ...(mode === "params" ? { has_params: true } : {}),
+        ...(mode === "subdomains" ? { asset_type: "subdomain" } : {}),
+        limit,
+      });
+      const vals = Array.from(new Set(rows.map((r) => String(r.canonical_value || "").trim()).filter(Boolean)));
+      if (vals.length === 0) {
+        setFeedMsg(
+          mode === "live"
+            ? "No live in-scope HTTP URLs found yet. Run HTTPX first."
+            : mode === "params"
+            ? "No parameterized in-scope URLs found yet. Run Katana or GAU first."
+            : "No in-scope subdomains found yet. Run Subfinder or Amass first."
+        );
+        return;
+      }
+      setTargetsText(vals.join("\n"));
+      setFeedMsg(`Loaded ${vals.length} in-scope ${mode} target(s) from project inventory.`);
+      setApprovalId("");
+    } catch (e: any) {
+      setError(e.message || "Failed to load assets.");
+    } finally {
+      setFeeding(false);
+    }
+  };
 
   const ensureServerApproval = async (): Promise<string | undefined> => {
     if (!selectedTool) return undefined;
@@ -154,6 +200,8 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
     }
   };
 
+  const targetCount = getTargetsList().length;
+
   return (
     <div className="space-y-6">
       {/* Tool Selector Cards */}
@@ -166,19 +214,19 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
               onClick={() => selectTool(t)}
               className={`text-left p-4 rounded-xl border transition ${
                 active
-                  ? "bg-px-elevated border-px-accent shadow-lg shadow-sky-500/5"
+                  ? "bg-px-elevated border-px-accent ring-1 ring-px-accent/40 shadow-sm"
                   : "bg-px-surface border-px-border hover:border-px-accent/40"
               }`}
             >
-              <div className="flex items-center justify-between mb-1.5">
+              <div className="flex items-center justify-between mb-1.5 gap-2">
                 <span className="font-semibold text-px-text">{t.name}</span>
                 <span
-                  className={`text-[11px] px-2 py-0.5 rounded font-mono uppercase ${
+                  className={`text-[11px] px-2 py-0.5 rounded border font-mono font-semibold uppercase shrink-0 ${
                     t.risk_class === "high"
-                      ? "bg-red-500/15 text-red-400"
+                      ? "bg-px-danger/15 text-px-danger border-px-danger/35"
                       : t.risk_class === "medium"
-                      ? "bg-amber-400/15 text-amber-300"
-                      : "bg-emerald-400/15 text-emerald-300"
+                      ? "bg-px-warning/15 text-px-warning border-px-warning/35"
+                      : "bg-px-success/15 text-px-success border-px-success/35"
                   }`}
                 >
                   Risk: {t.risk_class}
@@ -187,7 +235,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
               <p className="text-xs text-px-muted line-clamp-2">{t.description}</p>
               <div className="mt-3 flex items-center justify-between text-[11px] font-mono text-px-muted">
                 <span>bin: {t.binary_name}</span>
-                <span className={t.binary_available ? "text-px-success" : "text-px-warning"}>
+                <span className={t.binary_available ? "text-px-success font-medium" : "text-px-warning font-medium"}>
                   {t.binary_available ? "Worker Ready" : "Worker Container"}
                 </span>
               </div>
@@ -203,12 +251,17 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
             <div>
               <h2 className="text-lg font-semibold text-px-text">{selectedTool.name} Configuration</h2>
               <p className="text-xs text-px-muted mt-0.5">
-                License: {selectedTool.license} • Adapter v1.0.0 • Executed via argument array (<code className="font-mono text-px-accent">shell=False</code>)
+                License: {selectedTool.license} • Adapter v{selectedTool.adapter_version || "1.0.6"} • Executed via argument array (
+                <code className="font-mono text-px-accent">shell=False</code>)
               </p>
             </div>
-            <div className="w-full sm:w-72">
+            <div className="w-full sm:w-80">
               <label className="block text-xs text-px-muted mb-1">Active Project (Scope Context)</label>
-              <select className="px-input" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+              <select
+                className="px-input pr-8 truncate text-xs"
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+              >
                 {projects.length === 0 && <option value="">No projects — create one first</option>}
                 {projects.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -222,15 +275,72 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-px-muted mb-1">Authorized Targets (one per line)</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-medium text-px-muted">
+                    Authorized Targets (one per line){targetCount > 0 ? ` — ${targetCount} loaded` : ""}
+                  </label>
+                  {targetsText && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTargetsText("");
+                        setFeedMsg("");
+                      }}
+                      className="text-[11px] text-px-muted hover:text-px-danger inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3 h-3" /> Clear
+                    </button>
+                  )}
+                </div>
                 <textarea
-                  rows={4}
+                  rows={5}
                   className="px-input font-mono text-xs"
-                  placeholder="example.test&#10;https://app.example.test"
+                  placeholder={
+                    PARAM_VALIDATION_TOOLS.has(selectedTool.tool_key)
+                      ? "https://app.example.test/search?q=1"
+                      : "example.test\nhttps://app.example.test"
+                  }
                   value={targetsText}
-                  onChange={(e) => setTargetsText(e.target.value)}
+                  onChange={(e) => {
+                    setTargetsText(e.target.value);
+                    setApprovalId("");
+                  }}
                 />
-                {scopes.length > 0 && (
+
+                {/* Smart Pipeline Asset Feeder */}
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={feeding || !projectId}
+                    onClick={() => loadAssetsIntoTargets("live")}
+                    className="text-[11px] font-mono px-2.5 py-1 rounded bg-px-accent/10 border border-px-accent/30 text-px-accent hover:bg-px-accent hover:text-white transition inline-flex items-center gap-1"
+                  >
+                    <Database className="w-3 h-3" /> Load Live URLs (HTTPX)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={feeding || !projectId}
+                    onClick={() => loadAssetsIntoTargets("params")}
+                    className="text-[11px] font-mono px-2.5 py-1 rounded bg-px-info/10 border border-px-info/30 text-px-info hover:bg-px-info hover:text-white transition inline-flex items-center gap-1"
+                  >
+                    <Database className="w-3 h-3" /> Load Parameterized URLs
+                  </button>
+                  {!PARAM_VALIDATION_TOOLS.has(selectedTool.tool_key) && (
+                    <button
+                      type="button"
+                      disabled={feeding || !projectId}
+                      onClick={() => loadAssetsIntoTargets("subdomains")}
+                      className="text-[11px] font-mono px-2.5 py-1 rounded bg-px-elevated border border-px-border text-px-text hover:border-px-accent transition inline-flex items-center gap-1"
+                    >
+                      <Database className="w-3 h-3" /> Load Subdomains
+                    </button>
+                  )}
+                </div>
+
+                {feedMsg && <div className="mt-1.5 text-[11px] font-mono text-px-success">{feedMsg}</div>}
+
+                {/* Quick Scope Chips (only for non-parameter-validation tools) */}
+                {scopes.length > 0 && !PARAM_VALIDATION_TOOLS.has(selectedTool.tool_key) && (
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {scopes
                       .filter((s) => s.is_inclusion)
@@ -239,7 +349,18 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                         <button
                           key={s.id}
                           type="button"
-                          onClick={() => setTargetsText(s.value.replace(/^\*\./, ""))}
+                          onClick={() => {
+                            const isPassive = PASSIVE_WILDCARD_TOOLS.has(selectedTool.tool_key);
+                            const val = isPassive ? s.value : s.value.replace(/^\*\./, "");
+                            setTargetsText((prev) => {
+                              const lines = prev
+                                .split(/\r?\n/)
+                                .map((l) => l.trim())
+                                .filter(Boolean);
+                              if (lines.includes(val)) return prev;
+                              return lines.length > 0 ? `${lines.join("\n")}\n${val}` : val;
+                            });
+                          }}
                           className="text-[11px] font-mono px-2 py-0.5 rounded bg-px-elevated border border-px-border text-px-accent hover:border-px-accent"
                         >
                           + {s.value}
@@ -252,13 +373,16 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
               <div>
                 <label className="block text-xs font-medium text-px-muted mb-1">Safety Preset</label>
                 <select
-                  className="px-input"
+                  className="px-input pr-8"
                   value={preset}
                   onChange={(e) => {
                     const pKey = e.target.value;
                     setPreset(pKey);
                     const pObj = selectedTool.presets[pKey];
-                    if (pObj) setConfig((prev) => ({ ...prev, ...pObj }));
+                    if (pObj) {
+                      const { label: _l, impact: _i, ...presetParams } = pObj;
+                      setConfig((prev) => ({ ...prev, ...presetParams }));
+                    }
                   }}
                 >
                   {Object.entries(selectedTool.presets).map(([k, v]: [string, any]) => (
@@ -292,7 +416,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                     </label>
                   ) : field.type === "select" ? (
                     <select
-                      className="px-input"
+                      className="px-input pr-8"
                       value={config[field.name] ?? field.default}
                       onChange={(e) => setConfig({ ...config, [field.name]: e.target.value })}
                     >
@@ -317,7 +441,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                             }}
                             className={`px-2.5 py-1 rounded-md text-xs font-mono uppercase border ${
                               checked
-                                ? "bg-px-accent/20 border-px-accent text-px-accent"
+                                ? "bg-px-accent/20 border-px-accent text-px-accent font-semibold"
                                 : "bg-px-bg border-px-border text-px-muted"
                             }`}
                           >
@@ -356,7 +480,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
           {selectedTool.requires_explicit_approval && (
             <div className="p-4 rounded-lg bg-px-danger/10 border border-px-danger/40 flex items-start gap-3">
               <ShieldAlert className="w-5 h-5 text-px-danger shrink-0 mt-0.5" />
-              <div className="space-y-2 text-xs">
+              <div className="space-y-2 text-xs flex-1">
                 <div className="font-semibold text-px-danger">Explicit Operator Approval Required</div>
                 <p className="text-px-text/90">
                   This validation profile performs active non-destructive probing. Confirm that target ownership,

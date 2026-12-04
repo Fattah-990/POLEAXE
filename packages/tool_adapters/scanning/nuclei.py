@@ -59,7 +59,18 @@ class NucleiAdapter(ToolAdapter):
                 "tags": ["cve"],
                 "rate_limit": 15,
                 "concurrency": 10,
-                "timeout_seconds": 420,
+                "follow_host_redirects": False,
+                "timeout_seconds": 480,
+            },
+            "bounty-triage": {
+                "label": "Bug Bounty High-Signal Triage (Recommended)",
+                "impact": "Targeted panels, exposures, misconfigs & CVEs with same-host redirects (25 req/s).",
+                "severities": ["low", "medium", "high", "critical"],
+                "tags": ["exposed-panels", "misconfig", "exposure", "cve"],
+                "rate_limit": 25,
+                "concurrency": 15,
+                "follow_host_redirects": True,
+                "timeout_seconds": 600,
             },
         }
 
@@ -81,6 +92,7 @@ class NucleiAdapter(ToolAdapter):
                 },
                 {"name": "rate_limit", "label": "Rate Limit (req/sec)", "type": "number", "min": 1, "max": 50, "default": 10},
                 {"name": "concurrency", "label": "Concurrency", "type": "number", "min": 1, "max": 20, "default": 5},
+                {"name": "follow_host_redirects", "label": "Follow Same-Host Redirects (-fhr, Egress-Gated)", "type": "boolean", "default": False},
                 {"name": "template_path", "label": "Custom Curated Template Path (Optional)", "type": "repo_file", "repo": "nuclei-templates", "default": ""},
                 {"name": "custom_headers", "label": "Custom RoE Headers (Optional, e.g. X-Bug-Bounty: handle;; Cookie: ...)", "type": "text", "default": ""},
             ]
@@ -135,6 +147,7 @@ class NucleiAdapter(ToolAdapter):
         if template_path:
             self._resolve_pinned_template_path(template_path)
 
+        follow_host_redirects = bool(config.get("follow_host_redirects", preset.get("follow_host_redirects", False)))
         custom_headers = parse_custom_headers(config.get("custom_headers", ""))
 
         return {
@@ -142,6 +155,7 @@ class NucleiAdapter(ToolAdapter):
             "tags": tags,
             "rate_limit": rate_limit,
             "concurrency": concurrency,
+            "follow_host_redirects": follow_host_redirects,
             "template_path": template_path,
             "custom_headers": custom_headers,
             "timeout_seconds": preset["timeout_seconds"],
@@ -157,15 +171,19 @@ class NucleiAdapter(ToolAdapter):
 
         pinned_tpl = self._resolve_pinned_template_path(validated_config.get("template_path", ""))
 
+        redirect_flag = "-fhr" if validated_config.get("follow_host_redirects") else "-dr"
         argv = [
             self.binary_name,
             "-l", targets_file,
             "-t", pinned_tpl,
             "-ni",
-            "-dr",
+            redirect_flag,
             "-jsonl",
             "-silent",
             "-nc",
+            "-timeout", "8",
+            "-retries", "1",
+            "-mhe", "25",
             "-rl", str(validated_config["rate_limit"]),
             "-c", str(validated_config["concurrency"]),
             "-severity", ",".join(validated_config["severities"]),

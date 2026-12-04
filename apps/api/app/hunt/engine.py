@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -32,6 +33,7 @@ CRITICAL_AUTH_PARAM_HINTS = {"token", "role", "admin", "file", "path", "secret"}
 
 SENSITIVE_PATH_HINTS = ("/api/", "/admin", "/auth", "/oauth", "/export", "/profile", "/debug")
 MISCONFIG_PATH_HINTS = ("/debug", "/metrics", "/swagger", "/openapi", "/graphql", "/.well-known", "/status", "/backup")
+BENIGN_WELL_KNOWN_PREFIXES = ("/.well-known/acme-challenge", "/.well-known/pki-validation", "/.well-known/security.txt")
 CRITICAL_PATH_HINTS = ("/admin", "/auth", "/oauth")
 
 
@@ -64,7 +66,7 @@ class HuntModeEngine:
     def _evaluate_cap(self, capability: str, security_policy: ProjectSecurityPolicy) -> tuple[str, str, str | None]:
         candidates = self.registry.resolve_capability(capability)
         if not candidates:
-            return "denied", f"Tidak ada plugin APPROVED untuk capability '{capability}'", None
+            return "denied", f"No APPROVED plugin available for capability '{capability}'", None
         plugin, cap_spec = candidates[0]
         decision = self.policy_engine.evaluate_capability(security_policy, plugin, cap_spec)
         return decision.verdict, decision.reason, plugin.tool_key
@@ -200,7 +202,7 @@ class HuntModeEngine:
             scheme = "https" if port == 443 else "http"
             netloc = f"{host}:{port}" if (scheme == "https" and port != 443) or (scheme == "http" and port != 80) else host
             url = f"{scheme}://{netloc}{path}?{param.name}=POLEAXE_PROBE"
-            ep_hash = abs(hash(param.endpoint_key)) % 10000
+            ep_hash = int(hashlib.sha256(param.endpoint_key.encode("utf-8")).hexdigest()[:8], 16) % 10000
 
             if pname in SENSITIVE_PARAM_HINTS:
                 self._maybe_append(
@@ -287,10 +289,11 @@ class HuntModeEngine:
             scheme = "https" if ep.port == 443 else "http"
             netloc = f"{ep.host}:{ep.port}" if (scheme == "https" and ep.port != 443) or (scheme == "http" and ep.port != 80) else ep.host
             ep_url = f"{scheme}://{netloc}{ep.path}"
-            ep_hash = abs(hash(ep.canonical_dedup_key)) % 10000
+            ep_hash = int(hashlib.sha256(ep.canonical_dedup_key.encode("utf-8")).hexdigest()[:8], 16) % 10000
             lower_path = ep.path.lower()
+            is_benign_well_known = any(lower_path.startswith(bp) for bp in BENIGN_WELL_KNOWN_PREFIXES)
 
-            if any(hint in lower_path for hint in MISCONFIG_PATH_HINTS):
+            if (not is_benign_well_known) and any(hint in lower_path for hint in MISCONFIG_PATH_HINTS):
                 self._maybe_append(
                     out,
                     seen,

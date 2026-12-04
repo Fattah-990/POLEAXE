@@ -1,12 +1,14 @@
 "use client";
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, FlaskConical, Play, ShieldCheck } from "lucide-react";
-import { apiFetch } from "@/lib/api";
+import { AuthProfileItem, apiFetch, listAuthProfiles } from "@/lib/api";
 import ToolRunnerPanel from "@/components/ui/ToolRunnerPanel";
 
 export default function ValidationLabPage() {
   const [projects, setProjects] = useState<any[]>([]);
   const [projectId, setProjectId] = useState("");
+  const [authProfiles, setAuthProfiles] = useState<AuthProfileItem[]>([]);
+  const [authProfileId, setAuthProfileId] = useState("");
   const [method, setMethod] = useState("GET");
   const [url, setUrl] = useState("");
   const [headersJson, setHeadersJson] = useState('{\n  "Accept": "application/json"\n}');
@@ -23,6 +25,14 @@ export default function ValidationLabPage() {
     });
   }, []);
 
+  useEffect(() => {
+    if (!projectId) return;
+    setAuthProfileId("");
+    listAuthProfiles(projectId)
+      .then((rows) => setAuthProfiles((rows || []).filter((r) => !r.expired)))
+      .catch(() => setAuthProfiles([]));
+  }, [projectId]);
+
   const runReplay = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
@@ -38,6 +48,7 @@ export default function ValidationLabPage() {
           headers,
           body,
           save_as_evidence: saveEvidence,
+          ...(authProfileId ? { auth_profile_id: authProfileId } : {}),
         }),
       });
       setResult(res);
@@ -60,15 +71,30 @@ export default function ValidationLabPage() {
 
       {/* Controlled HTTP Request Replay */}
       <div className="px-card p-6 space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="font-semibold flex items-center gap-2">
             <FlaskConical className="w-4 h-4 text-px-accent" /> Scoped HTTP Request Replay (Auto-Redacted)
           </h2>
-          <select className="px-input w-64" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>{p.name}</option>
-            ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              className="px-input w-56 pr-8 text-xs"
+              value={authProfileId}
+              onChange={(e) => setAuthProfileId(e.target.value)}
+              aria-label="AuthVault Profile"
+            >
+              <option value="">No AuthVault Profile (Anonymous)</option>
+              {authProfiles.map((ap) => (
+                <option key={ap.id} value={ap.id}>
+                  Vault: {ap.name}
+                </option>
+              ))}
+            </select>
+            <select className="px-input w-64 pr-8 text-xs truncate" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </select>
+          </div>
         </div>
 
         <form onSubmit={runReplay} className="space-y-4">

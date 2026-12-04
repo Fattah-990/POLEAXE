@@ -1,11 +1,9 @@
-# POLEAXE — Unified Offensive Security Workbench (v1.0.2 Hardened)
-
-# POLEAXE — Unified Offensive Security Workbench (v1.0)
+# POLEAXE — Unified Offensive Security Workbench (v1.0.6)
 
 **POLEAXE** is a production-ready, cloud-first, project-centric web platform for managing authorized penetration testing and bug bounty workflows end-to-end — from Scope definition and Reconnaissance through Scanning, Vulnerability Mapping, Controlled PoC Validation, SHA-256 Evidence Management, and Executive/Technical Reporting.
 
 ## Architecture Overview
-- **Frontend (`apps/web`)**: Next.js 14 (TypeScript), Tailwind CSS, Lucide Icons, dark security operations UI (`#0B1220` / `#111B2E` / `#38BDF8`), Inter + JetBrains Mono.
+- **Frontend (`apps/web`)**: Next.js 14 (TypeScript), Tailwind CSS, Lucide Icons, editorial security operations UI (Navy & Burnt Orange with Dark/Light modes).
 - **Control Plane API (`apps/api`)**: Python 3.12 + FastAPI, SQLAlchemy 2.0 + PostgreSQL 16, PBKDF2-SHA256 + JWT HttpOnly sessions, ownership-checked endpoints (IDOR-safe), immutable Audit Log.
 - **Fail-Closed Scope Engine (`packages/scope_engine`)**: Strict exclusion precedence (`admin.example.test` overrides `*.example.test`), domain label boundaries, IPv4/IPv6 CIDR validation, DNS revalidation, and SSRF protection blocking loopback, private RFC1918, link-local, IPv4-mapped IPv6, and cloud metadata (`169.254.169.254`).
 - **Tool Adapter Layer (`packages/tool_adapters`)**: Standardized `ToolAdapter` contract executing real binaries (`subfinder`, `amass`, `katana`, `nuclei`, `ffuf`, `sqlmap` limited validation) strictly via `subprocess.Popen(..., shell=False)` argument arrays — zero arbitrary shell execution.
@@ -20,8 +18,8 @@
 Requirements: Ubuntu/Debian/Kali VPS (recommended 4 vCPU, 8 GB RAM, 100 GB SSD) with Docker Engine & Docker Compose v2.
 
 ```bash
-# 1. Unzip and enter directory
-unzip poleaxe-project-v1.0.zip -d poleaxe && cd poleaxe
+# 1. Clone and enter directory
+git clone https://github.com/Fattah-990/POLEAXE.git && cd POLEAXE
 
 # 2. Configure domain & credentials (optional: deploy.sh auto-generates secrets if .env is absent)
 cp .env.example .env
@@ -32,6 +30,11 @@ nano .env
 chmod +x scripts/*.sh
 ./scripts/deploy.sh
 ```
+
+## First-Time Operator Login
+- **Bootstrap Registration (Default):** Leave `DEFAULT_ADMIN_PASSWORD` empty in `.env`. On first launch, `/login` opens a one-time **Create Operator** tab while the database has zero users.
+- **Pre-seeded Operator:** Set a unique >=12-character `DEFAULT_ADMIN_PASSWORD` in `.env` before starting; sign in with `DEFAULT_ADMIN_EMAIL` (default `operator@poleaxe.local`), then remove or rotate the password from `.env`.
+- **Local HTTP vs Production HTTPS:** Keep `COOKIE_SECURE=true` behind HTTPS. Set `COOKIE_SECURE=false` only when testing locally over plain `http://localhost`.
 
 ## Syncing Curated Repositories (SecLists, PayloadsAllTheThings, Nuclei-Templates)
 Either click **Clone Repository** directly in the **Repository Center** GUI, or run inside the API container:

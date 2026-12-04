@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   Crosshair,
   Terminal,
+  Sparkles,
 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import ThemeToggle from "@/components/ui/ThemeToggle";
@@ -37,6 +38,9 @@ export default function LoginPage() {
   const router = useRouter();
   const [mode, setMode] = useState<"login" | "register">("login");
   const [registrationEnabled, setRegistrationEnabled] = useState<boolean>(false);
+  const [bootstrapRequired, setBootstrapRequired] = useState<boolean>(false);
+  const [cookieSecureWarning, setCookieSecureWarning] = useState<boolean>(false);
+  const [version, setVersion] = useState<string>("1.0.6");
   const [email, setEmail] = useState("");
   const [fullName, setFullName] = useState("");
   const [password, setPassword] = useState("");
@@ -46,8 +50,32 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    apiFetch<{ registration_enabled: boolean }>("/auth/config")
-      .then((cfg) => setRegistrationEnabled(Boolean(cfg.registration_enabled)))
+    apiFetch<{
+      registration_enabled: boolean;
+      bootstrap_required?: boolean;
+      cookie_secure?: boolean;
+      version?: string;
+    }>("/auth/config")
+      .then((cfg) => {
+        const regOpen = Boolean(cfg.registration_enabled);
+        const firstRun = Boolean(cfg.bootstrap_required);
+        setRegistrationEnabled(regOpen);
+        setBootstrapRequired(firstRun);
+        if (firstRun && regOpen) {
+          setMode("register");
+        }
+        if (cfg.version) {
+          setVersion(cfg.version);
+        }
+        if (typeof window !== "undefined") {
+          const isHttp = window.location.protocol === "http:";
+          const host = window.location.hostname;
+          const isLocal = host === "localhost" || host === "127.0.0.1" || host === "::1";
+          if (Boolean(cfg.cookie_secure) && isHttp && !isLocal) {
+            setCookieSecureWarning(true);
+          }
+        }
+      })
       .catch(() => setRegistrationEnabled(false));
   }, []);
 
@@ -133,7 +161,7 @@ export default function LoginPage() {
 
         <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-px-sidebarMuted/80 pt-4 border-t border-px-sidebarBorder/80">
           <span>AUTHORIZED SECURITY OPERATIONS ONLY</span>
-          <span>v1.0.4 CONTROL PLANE</span>
+          <span>v{version} CONTROL PLANE</span>
         </div>
       </section>
 
@@ -141,15 +169,34 @@ export default function LoginPage() {
         <div className="w-full max-w-md px-card p-8 space-y-6 shadow-xl">
           <div className="space-y-1.5">
             <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-px-accent/10 border border-px-accent/25 text-[11px] font-mono font-semibold text-px-accent">
-              <Lock className="w-3 h-3" /> OPERATOR ACCESS
+              <Lock className="w-3 h-3" /> {bootstrapRequired ? "FIRST-RUN BOOTSTRAP" : "OPERATOR ACCESS"}
             </div>
             <h2 className="font-display text-2xl font-bold text-px-text tracking-tight pt-1">
-              {mode === "login" ? "Sign in to Workbench" : "Create Operator Account"}
+              {mode === "login" ? "Sign In to Workbench" : "Create Operator Account"}
             </h2>
             <p className="text-xs text-px-muted">
-              Authenticate with your operator credentials to access authorized engagements.
+              {bootstrapRequired && mode === "register"
+                ? "Create your initial administrator account. Public registration locks automatically once created."
+                : "Authenticate with your operator credentials to access authorized engagements."}
             </p>
           </div>
+
+          {bootstrapRequired && registrationEnabled && (
+            <div className="p-3 rounded-lg bg-px-info/15 border border-px-info/35 text-xs text-px-info flex items-start gap-2">
+              <Sparkles className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>Fresh installation detected (0 operators). Complete one-time bootstrap setup below.</span>
+            </div>
+          )}
+
+          {cookieSecureWarning && (
+            <div className="p-3 rounded-lg bg-px-warning/15 border border-px-warning/40 text-xs text-px-warning flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                <strong>HTTPS Required:</strong> <code>COOKIE_SECURE=true</code> is active while accessing over plain HTTP.
+                Enable HTTPS via Caddy (<code>POLEAXE_DOMAIN</code>) or set <code>COOKIE_SECURE=false</code> in <code>.env</code> for local HTTP testing.
+              </span>
+            </div>
+          )}
 
           {registrationEnabled && !mfaRequired && (
             <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-px-bg border border-px-border">
