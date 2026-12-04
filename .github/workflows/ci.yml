@@ -24,7 +24,7 @@ jobs:
 
       - name: Run unit & integration tests
         env:
-          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/apps/api
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/apps/api:${{ github.workspace }}/apps
           ENVIRONMENT: testing
         run: pytest apps/api/tests -q
 
@@ -48,8 +48,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
-          cache-dependency-path: apps/web/package-lock.json
 
       - name: Install dependencies & build Next.js app
         run: |
