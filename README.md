@@ -110,18 +110,18 @@ POLEAXE isolates ingress, web presentation, control-plane logic, task brokering,
 
 ```mermaid
 flowchart LR
-    User["Operator Browser"] --> Caddy["Caddy 2.8 Reverse Proxy\n(poleaxe-caddy-1 :80 / :443)"]
-    Caddy --> Web["Next.js Web UI\n(poleaxe-web-1 :3000)"]
-    Caddy --> API["FastAPI Control Plane\n(poleaxe-api-1 :8000)"]
+    User["Operator Browser"] --> Caddy["Caddy 2.8 Reverse Proxy<br/>poleaxe-caddy-1 :80 / :443"]
+    Caddy --> Web["Next.js Web UI<br/>poleaxe-web-1 :3000"]
+    Caddy --> API["FastAPI Control Plane<br/>poleaxe-api-1 :8000"]
 
-    API --> PG[("PostgreSQL 16\n(poleaxe-postgres-1 :5432)\nState, AuthVault & Audit Chain")]
-    API --> Redis[("Redis 7\n(poleaxe-redis-1 :6379)\nCelery Broker & SSE Pub/Sub")]
-    API -. "Optional profile: s3" .-> MinIO[("MinIO S3 Storage\n(:9000 API / :9001 Console)")]
+    API --> PG[("PostgreSQL 16<br/>poleaxe-postgres-1 :5432<br/>State, AuthVault & Audit")]
+    API --> Redis[("Redis 7<br/>poleaxe-redis-1 :6379<br/>Celery & SSE Pub/Sub")]
+    API -. "Optional profile: s3" .-> MinIO[("MinIO S3 Storage<br/>:9000 API / :9001 Console")]
 
-    Redis --> Worker["Non-Root Celery Worker\n(poleaxe-worker-1)\n10 Adapters &bull; shell=False"]
-    Worker --> ScopeEngine{"Worker Scope Engine\nSCOPE_RESOLVE_DNS=true\nALLOW_PRIVATE_LAB=false"}
-    ScopeEngine -- "DNS Fail / Out-of-Scope" --> Blocked["BLOCKED & Logged\n(Zero Target Traffic)"]
-    ScopeEngine -- "Verified In-Scope" --> Egress["Egress Gateway\n(poleaxe-egress-gateway-1\nControl :8081)"]
+    Redis --> Worker["Non-Root Celery Worker<br/>poleaxe-worker-1<br/>10 Adapters | shell=False"]
+    Worker --> ScopeEngine{"Worker Scope Engine<br/>SCOPE_RESOLVE_DNS=true<br/>ALLOW_PRIVATE_LAB=false"}
+    ScopeEngine -- "DNS Fail / Out-of-Scope" --> Blocked["BLOCKED & Logged<br/>Zero Target Traffic"]
+    ScopeEngine -- "Verified In-Scope" --> Egress["Egress Gateway<br/>poleaxe-egress-gateway-1<br/>Control :8081"]
     Egress --> Target["Authorized Target"]
 ```
 
