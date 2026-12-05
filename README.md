@@ -90,7 +90,6 @@ POLEAXE organizes the offensive security lifecycle into dedicated, interconnecte
 
 ## Interface Showcase
 
-> *Place your UI screenshots in `docs/screenshots/` to render them directly in GitHub.*
 
 | Reconnaissance & Asset Chaining | Hunt & Intelligence |
 | :---: | :---: |
