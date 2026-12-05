@@ -54,13 +54,17 @@ def _expand_domain_pattern(raw_identifier: str) -> list[str]:
     if not cleaned:
         return []
 
-    brace_match = re.search(r"\{([^}]+)\}", cleaned)
-    if brace_match:
-        options = [opt.strip() for opt in brace_match.group(1).split(",") if opt.strip()]
-        expanded: list[str] = []
-        for opt in options:
-            expanded.extend(_expand_domain_pattern(cleaned[: brace_match.start()] + opt + cleaned[brace_match.end() :]))
-        return expanded
+    open_idx = cleaned.find("{")
+    close_idx = cleaned.find("}", open_idx + 1) if open_idx != -1 else -1
+    if open_idx != -1 and close_idx > open_idx + 1:
+        options = [opt.strip() for opt in cleaned[open_idx + 1 : close_idx].split(",") if opt.strip()]
+        if options:
+            prefix = cleaned[:open_idx]
+            suffix = cleaned[close_idx + 1 :]
+            expanded: list[str] = []
+            for opt in options:
+                expanded.extend(_expand_domain_pattern(prefix + opt + suffix))
+            return expanded
 
     if "," in cleaned:
         parts = [p.strip() for p in cleaned.split(",") if p.strip()]

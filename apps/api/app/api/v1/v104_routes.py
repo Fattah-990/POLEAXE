@@ -697,9 +697,15 @@ def decide_workbench_hunt_approval(
                     target_ref=job.id,
                     meta={"candidate_id": candidate_id, "tool": exec_tool_key, "target": target},
                 )
-            except (ScopeBlockedError, ValueError, BrokerUnavailableError) as exc:
+            except ScopeBlockedError:
                 execution_status = "deferred"
-                execution_note = str(exc)
+                execution_note = "Target blocked by scope policy."
+            except BrokerUnavailableError:
+                execution_status = "deferred"
+                execution_note = "Execution broker unavailable."
+            except ValueError:
+                execution_status = "deferred"
+                execution_note = "Invalid execution parameters."
 
     return {
         "approval_id": approval.id,
@@ -880,8 +886,12 @@ def bulk_decide_workbench_hunt_approvals(
                     job.celery_task_id = task_id
                     db.commit()
                     dispatched_jobs.append({"job_id": job.id, "tool_key": exec_tool_key, "target_count": len(t_group)})
-                except (ScopeBlockedError, ValueError, BrokerUnavailableError) as exc:
-                    skipped.append({"candidate_id": exec_tool_key, "reason": str(exc)})
+                except ScopeBlockedError:
+                    skipped.append({"candidate_id": exec_tool_key, "reason": "Target blocked by scope policy."})
+                except BrokerUnavailableError:
+                    skipped.append({"candidate_id": exec_tool_key, "reason": "Execution broker unavailable."})
+                except ValueError:
+                    skipped.append({"candidate_id": exec_tool_key, "reason": "Invalid execution parameters."})
 
     record_audit(
         db,

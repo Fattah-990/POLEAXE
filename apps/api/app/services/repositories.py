@@ -41,18 +41,20 @@ CURATED_REPOS = [
     },
 ]
 
-CURATED_REPO_NAMES = frozenset(item["name"] for item in CURATED_REPOS)
+CURATED_REPO_MAP = {item["name"]: item for item in CURATED_REPOS}
+CURATED_REPO_NAMES = frozenset(CURATED_REPO_MAP.keys())
 
 
 def _resolve_repo_root(repo_name: str) -> Path:
     """Strictly validate repo_name against curated allowlist and contain within REPOSITORIES_DIR (F-01)."""
-    if not repo_name or repo_name not in CURATED_REPO_NAMES:
+    meta = CURATED_REPO_MAP.get(repo_name)
+    if not meta:
         raise ValueError(f"Unknown or disallowed repository: {repo_name}")
-    repos_root = Path(settings.REPOSITORIES_DIR).resolve()
-    base = (repos_root / repo_name).resolve()
-    if not base.is_relative_to(repos_root) or base == repos_root:
+    repos_root = os.path.realpath(str(settings.REPOSITORIES_DIR))
+    base_str = os.path.realpath(os.path.join(repos_root, meta["name"]))
+    if not base_str.startswith(repos_root + os.sep):
         raise ValueError("Repository path escapes allowed root boundary.")
-    return base
+    return Path(base_str)
 
 
 def _resolve_repo_subpath(base: Path, rel_path: str) -> Path:
@@ -62,10 +64,11 @@ def _resolve_repo_subpath(base: Path, rel_path: str) -> Path:
     cleaned = rel_path.lstrip("/")
     if any(part == ".." for part in Path(cleaned).parts):
         raise ValueError("Parent directory traversal is forbidden.")
-    target = (base / cleaned).resolve()
-    if not target.is_relative_to(base):
+    base_str = os.path.realpath(str(base))
+    target_str = os.path.realpath(os.path.join(base_str, cleaned))
+    if target_str != base_str and not target_str.startswith(base_str + os.sep):
         raise ValueError("Path escapes repository boundary.")
-    return target
+    return Path(target_str)
 
 
 def ensure_default_resources(db: Session) -> List[ToolResource]:
@@ -134,8 +137,11 @@ def _compute_dir_manifest_hash(repo_path: Path) -> str:
 
 
 def sync_repository(db: Session, repo_name: str) -> Dict[str, Any]:
-    repo_path = _resolve_repo_root(repo_name)
-    rec = db.query(ToolResource).filter(ToolResource.name == repo_name).first()
+    meta = CURATED_REPO_MAP.get(repo_name)
+    if not meta:
+        raise ValueError(f"Unknown curated repository: {repo_name}")
+    repo_path = _resolve_repo_root(meta["name"])
+    rec = db.query(ToolResource).filter(ToolResource.name == meta["name"]).first()
     if not rec:
         raise ValueError(f"Unknown curated repository: {repo_name}")
 
@@ -144,7 +150,7 @@ def sync_repository(db: Session, repo_name: str) -> Dict[str, Any]:
     if (repo_path / ".git").exists():
         cmd = ["git", "-C", str(repo_path), "pull", "--ff-only", "--depth", "1"]
     else:
-        cmd = ["git", "clone", "--depth", "1", rec.source_url, str(repo_path)]
+        cmd = ["git", "clone", "--depth", "1", "--", meta["source_url"], str(repo_path)]
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, shell=False)
     if proc.returncode != 0:

@@ -651,8 +651,8 @@ def import_hackerone_scope(
             etype = _infer_scope_entry_type(cand)
             try:
                 norm_type, norm_val = validate_scope_rule_syntax(etype, cand)
-            except ValueError as exc:
-                skipped.append({"identifier": cand, "reason": str(exc)})
+            except ValueError:
+                skipped.append({"identifier": cand, "reason": "invalid_scope_syntax"})
                 continue
             key = (is_inc, norm_type.lower(), norm_val.lower())
             if key in existing_keys:

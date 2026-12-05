@@ -5,6 +5,7 @@ Computes SHA-256 integrity hashes on every stored artifact and enforces strict p
 """
 from __future__ import annotations
 import hashlib
+import os
 from pathlib import Path
 from typing import Tuple
 
@@ -29,10 +30,11 @@ class StorageService:
 
     def _local_dest(self, storage_key: str) -> Path:
         safe_key = self._safe_key(storage_key)
-        dest = (self.base_dir / safe_key).resolve()
-        if not dest.is_relative_to(self.base_dir):
+        base_str = os.path.realpath(str(self.base_dir))
+        dest_str = os.path.realpath(os.path.join(base_str, safe_key))
+        if not dest_str.startswith(base_str + os.sep):
             raise ValueError("Storage path escapes base storage directory.")
-        return dest
+        return Path(dest_str)
 
     def _get_s3(self):
         if self._s3 is None:

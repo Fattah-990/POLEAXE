@@ -1,4 +1,5 @@
 from __future__ import annotations
+from urllib.parse import urlparse
 
 import json
 import os
@@ -56,11 +57,12 @@ def build_webhook_payload(
         lines.append(f"- _...and {len(highlighted_findings) - 5} more high-priority findings_")
 
     summary_text = "\n".join(lines)
-    url_lower = (webhook_url or "").lower()
+    parsed = urlparse(webhook_url or "")
+    host = (parsed.hostname or "").lower()
 
-    if "discord.com/api/webhooks" in url_lower or "discordapp.com/api/webhooks" in url_lower:
+    if host in {"discord.com", "discordapp.com"} and parsed.path.startswith("/api/webhooks/"):
         return {"content": summary_text[:1900]}
-    if "hooks.slack.com/" in url_lower:
+    if host == "hooks.slack.com":
         return {"text": summary_text.replace("**", "*")}
     return {
         "event": "poleaxe.job.alert",
