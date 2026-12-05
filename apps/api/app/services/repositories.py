@@ -65,8 +65,10 @@ def _resolve_repo_subpath(base: Path, rel_path: str) -> Path:
     if any(part == ".." for part in Path(cleaned).parts):
         raise ValueError("Parent directory traversal is forbidden.")
     base_str = os.path.realpath(str(base))
+    if not cleaned:
+        return Path(base_str)
     target_str = os.path.realpath(os.path.join(base_str, cleaned))
-    if target_str != base_str and not target_str.startswith(base_str + os.sep):
+    if not target_str.startswith(base_str + os.sep):
         raise ValueError("Path escapes repository boundary.")
     return Path(target_str)
 

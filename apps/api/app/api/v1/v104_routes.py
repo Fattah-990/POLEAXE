@@ -804,8 +804,8 @@ def bulk_decide_workbench_hunt_approvals(
         target = cand.target_url or cand.host
         try:
             scope_engine.assert_allowed(target)
-        except ScopeBlockedError as exc:
-            skipped.append({"candidate_id": cand.candidate_id, "reason": str(exc)})
+        except ScopeBlockedError:
+            skipped.append({"candidate_id": cand.candidate_id, "reason": "Target blocked by scope policy."})
             continue
 
         resolved = registry.resolve_capability(cand.capability)
