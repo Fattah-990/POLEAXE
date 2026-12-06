@@ -19,6 +19,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: apps/api/requirements.txt
 
       - name: Install backend & test dependencies
         run: |
@@ -33,13 +35,17 @@ jobs:
           WORK_DIR_BASE: ${{ runner.temp }}/poleaxe_ci/jobs
         run: pytest apps/api/tests -q
 
-      - name: Validate docker-compose configuration
-        run: cp .env.example .env && docker compose config --quiet
+      - name: Validate CLI syntax and docker-compose configurations
+        run: |
+          bash -n scripts/poleaxe
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose -f docker-compose.alpha.yml config --quiet
 
       - name: Check for local host paths and sensitive tracked files
         run: |
           test -z "$(git ls-files | grep -iE '(^\.env$|\.pem$|\.key$|\.sqlite|\.db$|\.bak$)')"
-          ! git grep -nE '/home/fattah|poleaxe-alpha-internal-jwt-secret' -- ':!apps/api/tests/*' ':!.github/workflows/*'
+          ! git grep -nE '/home/fattah|poleaxe-alpha-internal-jwt-secret|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}' -- ':!apps/api/tests/*' ':!.github/workflows/*' ':!packages/tool_adapters/base.py'
 
   frontend-build:
     runs-on: ubuntu-latest

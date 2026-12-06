@@ -17,10 +17,16 @@ except ImportError:
     _AESGCM = None
 
 
+def _require_aesgcm_in_prod() -> None:
+    if _AESGCM is None and os.environ.get("ENVIRONMENT", "production").strip().lower() == "production":
+        raise RuntimeError("Fail-closed: cryptography AESGCM is required in production.")
+
+
 def _aead_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> bytes:
     if _AESGCM is not None:
         return _AESGCM(key).encrypt(nonce, plaintext, aad)
-    # Fallback AEAD terautentikasi (CTR-stream SHA-256 + HMAC-SHA256)
+    _require_aesgcm_in_prod()
+    # Fallback AEAD terautentikasi (hanya untuk unit test non-produksi)
     enc_key = hmac.new(key, b"enc", hashlib.sha256).digest()
     mac_key = hmac.new(key, b"mac", hashlib.sha256).digest()
     stream = bytearray()
@@ -37,6 +43,7 @@ def _aead_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> byt
 def _aead_decrypt(key: bytes, nonce: bytes, ciphertext_with_tag: bytes, aad: bytes) -> bytes:
     if _AESGCM is not None:
         return _AESGCM(key).decrypt(nonce, ciphertext_with_tag, aad)
+    _require_aesgcm_in_prod()
     if len(ciphertext_with_tag) < 32:
         raise ValueError("Ciphertext tidak valid")
     ct, tag = ciphertext_with_tag[:-32], ciphertext_with_tag[-32:]
@@ -218,3 +225,27 @@ class AuthVault:
             os.close(fd)
         os.chmod(fpath, 0o600)
         return fpath
+
+
+def derive_vault_key(secret_seed: str) -> bytes:
+    return hashlib.sha256(f"poleaxe-auth-vault-v1:{secret_seed}".encode("utf-8")).digest()
+
+
+def decrypt_auth_profile_record(profile, secret_seed: str) -> dict[str, str]:
+    """Decrypt a persisted SQLAlchemy AuthProfile record with TTL enforcement."""
+    from datetime import datetime, timezone
+
+    if profile.expires_at is not None:
+        exp = profile.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp < datetime.now(timezone.utc):
+            raise ValueError("Auth profile has expired. Create a fresh session profile.")
+    nonce = base64.b64decode(profile.nonce_b64)
+    ct = base64.b64decode(profile.ciphertext_b64)
+    aad = f"{profile.project_id}:{profile.id}".encode("utf-8")
+    raw = _aead_decrypt(derive_vault_key(secret_seed), nonce, ct, aad)
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("Decrypted AuthVault payload is malformed.")
+    return {str(k): str(v) for k, v in parsed.items()}

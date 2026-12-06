@@ -90,6 +90,15 @@ ALWAYS_BLOCKED_NETWORKS = [
     ipaddress.ip_network("fd00:ec2::254/128"),  # AWS IMDSv2 IPv6 Metadata
 ]
 
+NON_LAB_BLOCKED_NETWORKS = [
+    ipaddress.ip_network("100.64.0.0/10"),      # CGNAT
+    ipaddress.ip_network("192.0.0.0/24"),       # IETF Protocol
+    ipaddress.ip_network("198.18.0.0/15"),      # Benchmark
+    ipaddress.ip_network("100::/64"),           # Discard-Only
+    ipaddress.ip_network("64:ff9b::/96"),       # NAT64
+    ipaddress.ip_network("2002::/16"),          # 6to4
+]
+
 BLOCKED_HOSTNAMES = {
     "localhost",
     "localhost.localdomain",
@@ -115,11 +124,12 @@ def normalize_hostname(raw: str) -> str:
     return host
 
 
-def canonicalize_url_path(raw_path: str) -> str:
+def canonicalize_url_path(raw_path: str, allow_encoded_control_chars: bool = False) -> str:
     """
     Canonicalize a URL path for strict scope/exclusion matching (F-03):
+    - Rejects raw unencoded null/CR/LF bytes unconditionally
     - Iteratively percent-decodes (defeating single/double encoding bypasses)
-    - Rejects null/CR/LF bytes
+    - Rejects decoded null/CR/LF unless allow_encoded_control_chars=True (Validation Lab CRLF/null-byte tests)
     - Converts backslashes to forward slashes
     - Strips RFC 3986 matrix parameters (;param=val) on every path segment
     - Collapses repeated slashes (// -> /) and resolves dot-segments (/a/../b -> /b)
@@ -127,6 +137,8 @@ def canonicalize_url_path(raw_path: str) -> str:
     """
     if not raw_path:
         return "/"
+    if "\x00" in raw_path or "\r" in raw_path or "\n" in raw_path:
+        raise ValueError("URL path contains raw illegal control characters.")
     p = raw_path
     for _ in range(4):
         decoded = unquote(p)
@@ -134,7 +146,10 @@ def canonicalize_url_path(raw_path: str) -> str:
             break
         p = decoded
     if "\x00" in p or "\r" in p or "\n" in p:
-        raise ValueError("URL path contains illegal control characters.")
+        if not allow_encoded_control_chars:
+            raise ValueError("URL path contains illegal control characters.")
+        # Strip control bytes only for canonical exclusion matching so /admin%00 still matches /admin
+        p = p.replace("\x00", "").replace("\r", "").replace("\n", "")
     p = p.replace("\\", "/")
     raw_segments = p.split("/")
     clean_segments = [seg.split(";", 1)[0] for seg in raw_segments]
@@ -274,7 +289,7 @@ def is_ip_blocked(
             return True, f"IP {ip_obj} falls inside permanently blocked network {net}"
 
     if allow_private:
-        if ip_obj.is_private and allowed_lab_cidrs:
+        if allowed_lab_cidrs:
             for cidr in allowed_lab_cidrs:
                 try:
                     lab_net = ipaddress.ip_network(cidr, strict=False)
@@ -282,7 +297,11 @@ def is_ip_blocked(
                         return False, ""
                 except ValueError:
                     continue
-            return True, f"Private IP {ip_obj} is outside configured ALLOWED_LAB_CIDRS."
+            if ip_obj.is_private:
+                return True, f"Private IP {ip_obj} is outside configured ALLOWED_LAB_CIDRS."
+        for net in NON_LAB_BLOCKED_NETWORKS:
+            if ip_obj.version == net.version and ip_obj in net:
+                return True, f"Non-lab special-purpose IP blocked: {ip_obj} ({net})"
         return False, ""
 
     if ip_obj.is_private:
@@ -311,7 +330,7 @@ def is_cidr_target_blocked(
             return True, f"CIDR target {target_net} overlaps permanently blocked network {blocked}"
 
     if allow_private:
-        if target_net.is_private and allowed_lab_cidrs:
+        if allowed_lab_cidrs:
             for cidr in allowed_lab_cidrs:
                 try:
                     lab_net = ipaddress.ip_network(cidr, strict=False)
@@ -319,7 +338,11 @@ def is_cidr_target_blocked(
                         return False, ""
                 except ValueError:
                     continue
-            return True, f"Private CIDR target {target_net} is not contained within ALLOWED_LAB_CIDRS."
+            if target_net.is_private:
+                return True, f"Private CIDR target {target_net} is not contained within ALLOWED_LAB_CIDRS."
+        for blocked in NON_LAB_BLOCKED_NETWORKS:
+            if target_net.version == blocked.version and target_net.overlaps(blocked):
+                return True, f"CIDR target {target_net} overlaps non-lab blocked network {blocked}"
         return False, ""
 
     for blocked in BLOCKED_NETWORKS:
@@ -342,11 +365,20 @@ def domain_matches_wildcard(host: str, pattern: str) -> bool:
     return host.endswith("." + pattern)
 
 
-def extract_target_parts(target: str) -> Tuple[str, Optional[int], Optional[str], str]:
+def extract_target_parts(
+    target: str,
+    allow_encoded_control_chars: bool = False,
+) -> Tuple[str, Optional[int], Optional[str], str]:
     """Parse URL, host:port, IP, CIDR, or domain into (host, port, protocol, path)."""
+    if not isinstance(target, str):
+        raise ValueError("Target must be a string")
+    if any(ch in target for ch in ("\r", "\n", "\t", "\x00")):
+        raise ValueError("Target contains forbidden control characters (CR/LF/TAB/NUL).")
     raw = target.strip()
     if not raw:
         raise ValueError("Empty target")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("Target must not contain embedded whitespace.")
 
     protocol: Optional[str] = None
     port: Optional[int] = None
@@ -364,7 +396,7 @@ def extract_target_parts(target: str) -> Tuple[str, Optional[int], Optional[str]
         raw_path = parsed.path or "/"
         if parsed.params:
             raw_path = f"{raw_path};{parsed.params}"
-        path = canonicalize_url_path(raw_path)
+        path = canonicalize_url_path(raw_path, allow_encoded_control_chars=allow_encoded_control_chars)
     else:
         if "/" in raw and not raw.startswith("http"):
             try:
@@ -380,7 +412,7 @@ def extract_target_parts(target: str) -> Tuple[str, Optional[int], Optional[str]
         raw_path = parsed.path or ""
         if parsed.params:
             raw_path = f"{raw_path};{parsed.params}"
-        path = canonicalize_url_path(raw_path) if raw_path else ""
+        path = canonicalize_url_path(raw_path, allow_encoded_control_chars=allow_encoded_control_chars) if raw_path else ""
 
     try:
         ip_obj = ipaddress.ip_address(host)
@@ -522,7 +554,7 @@ class ScopeEngine:
 
         return False
 
-    def validate(self, target: str) -> ScopeValidationResult:
+    def validate(self, target: str, allow_encoded_control_chars: bool = False) -> ScopeValidationResult:
         now = datetime.now(timezone.utc)
 
         # 1. Fail-closed authorization expiry check
@@ -571,7 +603,10 @@ class ScopeEngine:
 
         # 3. Parse target
         try:
-            host, port, protocol, path = extract_target_parts(target)
+            host, port, protocol, path = extract_target_parts(
+                target,
+                allow_encoded_control_chars=allow_encoded_control_chars,
+            )
         except ValueError as exc:
             return ScopeValidationResult(
                 allowed=False,
@@ -727,8 +762,8 @@ class ScopeEngine:
             reason="Target did not match any active inclusion rule (fail-closed).",
         )
 
-    def assert_allowed(self, target: str) -> ScopeValidationResult:
-        res = self.validate(target)
+    def assert_allowed(self, target: str, allow_encoded_control_chars: bool = False) -> ScopeValidationResult:
+        res = self.validate(target, allow_encoded_control_chars=allow_encoded_control_chars)
         if not res.allowed:
             raise ScopeBlockedError(res.reason)
         return res

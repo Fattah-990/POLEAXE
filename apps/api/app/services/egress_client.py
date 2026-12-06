@@ -97,6 +97,7 @@ def build_egress_session_payload(
 ) -> dict[str, Any]:
     include_patterns: list[str] = []
     exclude_patterns: list[str] = []
+    exclude_cidrs: list[str] = []
     allowed_ports: set[int] = {80, 443}
     lab_cidrs: list[str] = []
 
@@ -119,10 +120,13 @@ def build_egress_session_payload(
                 if isinstance(sp, int) and 1 <= sp <= 65535:
                     allowed_ports.add(sp)
 
-        if is_inc and allow_private_lab and "/" in raw_val and "://" not in raw_val:
+        if "/" in raw_val and "://" not in raw_val:
             try:
                 net = ipaddress.ip_network(raw_val, strict=False)
-                if net.is_private and str(net) not in lab_cidrs:
+                if not is_inc:
+                    if str(net) not in exclude_cidrs:
+                        exclude_cidrs.append(str(net))
+                elif allow_private_lab and net.is_private and str(net) not in lab_cidrs:
                     lab_cidrs.append(str(net))
             except ValueError:
                 pass
@@ -166,6 +170,7 @@ def build_egress_session_payload(
         "scope_snapshot_id": f"project-{project_id}",
         "include_host_patterns": include_patterns,
         "exclude_host_patterns": exclude_patterns,
+        "exclude_cidrs": exclude_cidrs,
         "allowed_ports": sorted(allowed_ports),
         "project_lab_cidrs": lab_cidrs,
         "per_host_rate_limit_req_per_sec": egress_rate,
@@ -198,11 +203,15 @@ def register_egress_session(
     allow_private_lab: bool = False,
     allowed_lab_cidrs: str = "",
 ) -> dict[str, str]:
+    if (tool_key or "").strip().lower() not in EGRESS_ROUTED_TOOLS:
+        return {}
     control_url = _egress_control_url()
     proxy_url = _egress_proxy_url()
     if not control_url or not proxy_url:
-        return {}
-    if (tool_key or "").strip().lower() not in EGRESS_ROUTED_TOOLS:
+        if _egress_required():
+            raise EgressGatewayError(
+                "Fail-closed: EGRESS_REQUIRED=true but EGRESS_CONTROL_URL or EGRESS_PROXY_URL is not configured."
+            )
         return {}
 
     payload = build_egress_session_payload(

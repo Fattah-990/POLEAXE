@@ -94,10 +94,25 @@ class GauAdapter(ToolAdapter):
         argv.append(validated_config["domain"])
         return argv
 
+    @staticmethod
+    def _url_priority_score(url: str) -> int:
+        low = url.lower()
+        score = 0
+        if "?" in low and "=" in low.split("?", 1)[1]:
+            score += 40
+        if any(k in low for k in ("/api/", "/graphql", "/v1/", "/v2/", "/auth", "/admin", "/oauth")):
+            score += 25
+        if low.endswith(".js") or ".js?" in low:
+            score += 15
+        if any(low.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".woff", ".woff2", ".ico")):
+            score -= 20
+        return score
+
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:
-        assets: List[NormalizedAsset] = []
-        seen = set()
-        max_urls = 5000
+        seen: set[str] = set()
+        candidates: list[str] = []
+        raw_cap = 25_000
+        max_urls = int(os.environ.get("MAX_DISCOVERED_URLS", "10000") or "10000")
         for line in result.stdout.splitlines():
             s = line.strip()
             if not s:
@@ -110,15 +125,22 @@ class GauAdapter(ToolAdapter):
                     continue
             if url and "://" in url and url not in seen:
                 seen.add(url)
-                assets.append(
-                    NormalizedAsset(
-                        asset_type="endpoint",
-                        canonical_value=url,
-                        source_tool="gau",
-                        confidence="medium",
-                        metadata={"method": "GET"},
-                    )
-                )
-                if len(assets) >= max_urls:
+                candidates.append(url)
+                if len(candidates) >= raw_cap:
                     break
+
+        if len(candidates) > max_urls:
+            candidates.sort(key=lambda u: (-self._url_priority_score(u), len(u)))
+            candidates = candidates[:max_urls]
+
+        assets = [
+            NormalizedAsset(
+                asset_type="endpoint",
+                canonical_value=u,
+                source_tool="gau",
+                confidence="medium",
+                metadata={"method": "GET"},
+            )
+            for u in candidates
+        ]
         return {"assets": assets, "findings": []}

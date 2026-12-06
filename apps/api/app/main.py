@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from app.api.v1.routes import router as v1_router
 from app.api.v1.v104_routes import router as v104_router
 from app.core.config import settings
-from app.core.database import Base, SessionLocal, engine
+from app.core.database import Base, SessionLocal, engine, ensure_v107_schema_upgrades
 from app.core.security import hash_password
 from app.models.models import User, Workspace
 from app.services.repositories import ensure_default_resources
@@ -19,6 +19,7 @@ from app.services.repositories import ensure_default_resources
 async def lifespan(app: FastAPI):
     settings.validate_startup_security()
     Base.metadata.create_all(bind=engine)
+    ensure_v107_schema_upgrades(engine)
 
     db = SessionLocal()
     try:
@@ -77,12 +78,19 @@ async def csrf_origin_guard(request: Request, call_next):
                 content={"detail": "CSRF validation failed: missing Origin or Referer header."},
             )
         parsed = urlparse(source)
-        src_origin = f"{parsed.scheme}://{parsed.netloc}".lower()
+        src_scheme = (parsed.scheme or "").lower()
+        src_origin = f"{src_scheme}://{parsed.netloc}".lower()
         src_host = (parsed.netloc or "").lower()
-        if not parsed.scheme or not parsed.netloc or (src_origin not in allowed_origins and src_host != host):
+        is_local_host = host.split(":", 1)[0] in ("localhost", "127.0.0.1", "testserver")
+        if not src_scheme or not parsed.netloc or (src_origin not in allowed_origins and src_host != host):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "CSRF validation failed: untrusted Origin header."},
+            )
+        if settings.COOKIE_SECURE and not is_local_host and src_scheme != "https":
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "CSRF validation failed: HTTPS Origin required when COOKIE_SECURE is enabled."},
             )
     return await call_next(request)
 

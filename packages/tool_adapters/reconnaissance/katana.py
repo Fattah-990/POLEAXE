@@ -112,30 +112,57 @@ class KatanaAdapter(ToolAdapter):
             argv.extend(["-H", hdr])
         return argv
 
+    @staticmethod
+    def _endpoint_priority(url: str, method: str) -> int:
+        low = url.lower()
+        score = 0
+        if method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+            score += 30
+        if "?" in low and "=" in low.split("?", 1)[1]:
+            score += 40
+        if any(k in low for k in ("/api/", "/graphql", "/v1/", "/v2/", "/auth", "/admin", "/oauth")):
+            score += 25
+        if low.endswith(".js") or ".js?" in low:
+            score += 15
+        if any(low.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".woff", ".woff2", ".ico")):
+            score -= 20
+        return score
+
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:
-        assets: List[NormalizedAsset] = []
-        seen = set()
+        seen: set[str] = set()
+        items: list[tuple[str, str]] = []
+        raw_cap = 25_000
+        max_endpoints = int(os.environ.get("MAX_DISCOVERED_URLS", "10000") or "10000")
         for line in result.stdout.splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
                 data = json.loads(line)
-                endpoint = data.get("request", {}).get("endpoint") or data.get("endpoint") or ""
-                method = data.get("request", {}).get("method", "GET")
+                endpoint = str(data.get("request", {}).get("endpoint") or data.get("endpoint") or "").strip()
+                method = str(data.get("request", {}).get("method", "GET")).strip()
             except json.JSONDecodeError:
                 endpoint = line
                 method = "GET"
 
             if endpoint and endpoint not in seen:
                 seen.add(endpoint)
-                assets.append(
-                    NormalizedAsset(
-                        asset_type="endpoint",
-                        canonical_value=endpoint,
-                        source_tool="katana",
-                        confidence="high",
-                        metadata={"method": method},
-                    )
-                )
+                items.append((endpoint, method))
+                if len(items) >= raw_cap:
+                    break
+
+        if len(items) > max_endpoints:
+            items.sort(key=lambda pair: (-self._endpoint_priority(pair[0], pair[1]), len(pair[0])))
+            items = items[:max_endpoints]
+
+        assets = [
+            NormalizedAsset(
+                asset_type="endpoint",
+                canonical_value=endpoint,
+                source_tool="katana",
+                confidence="high",
+                metadata={"method": method},
+            )
+            for endpoint, method in items
+        ]
         return {"assets": assets, "findings": []}

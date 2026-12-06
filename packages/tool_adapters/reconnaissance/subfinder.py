@@ -81,12 +81,20 @@ class SubfinderAdapter(ToolAdapter):
         }
 
     def build_argv(self, validated_config: Dict[str, Any], targets: List[str], work_dir: str) -> List[str]:
+        from urllib.parse import urlparse
         os.makedirs(work_dir, exist_ok=True)
         targets_file = os.path.join(work_dir, "targets.txt")
         with open(targets_file, "w", encoding="utf-8") as f:
             for t in targets:
-                clean = t.strip().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].lstrip("*.")
-                f.write(clean + "\n")
+                raw = t.strip()
+                if not raw:
+                    continue
+                parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+                clean = (parsed.hostname or raw.split("/", 1)[0]).strip().lower().rstrip(".")
+                while clean.startswith("*."):
+                    clean = clean[2:]
+                if clean:
+                    f.write(clean + "\n")
 
         argv = [
             self.binary_name,

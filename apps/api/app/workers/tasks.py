@@ -10,9 +10,11 @@ import hashlib
 import os
 import shutil
 import threading
+import time
 from datetime import datetime, timezone
 from typing import List
 
+import contextlib
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -20,6 +22,7 @@ from app.core.database import SessionLocal
 from app.models.models import (
     Asset,
     AssetSource,
+    AuthProfile,
     Evidence,
     Finding,
     FindingSource,
@@ -32,6 +35,7 @@ from app.services.audit import record_audit
 from app.services.egress_client import register_egress_session, revoke_egress_session
 from app.services.notifier import send_job_alert
 from app.services.storage import storage_service
+from app.vault.auth_vault import decrypt_auth_profile_record
 from app.workers.celery_app import celery_app
 from packages.scope_engine.engine import ScopeBlockedError, ScopeEngine, ScopeRule
 from packages.tool_adapters.base import ExecutionContext, redact_sensitive
@@ -63,15 +67,44 @@ def build_scope_engine_for_project(project: Project, scopes: List[ScopeEntry], r
     )
 
 
+class _EventBatcher:
+    """Buffers JobEvent rows and flushes in batches to prevent DB commit storms on large scans."""
+
+    def __init__(self, db: Session, job_id: str, batch_size: int = 40, flush_interval_sec: float = 0.5) -> None:
+        self.db = db
+        self.job_id = job_id
+        self.batch_size = batch_size
+        self.flush_interval_sec = flush_interval_sec
+        self.extra_secrets: list[str] = []
+        self._pending: list[JobEvent] = []
+        self._last_flush = time.monotonic()
+
+    def add(self, seq: int, event_type: str, payload: str, force_flush: bool = False) -> None:
+        self._pending.append(
+            JobEvent(
+                job_id=self.job_id,
+                seq=seq,
+                event_type=event_type,
+                payload=redact_sensitive(payload, self.extra_secrets)[:4000],
+            )
+        )
+        now = time.monotonic()
+        if force_flush or len(self._pending) >= self.batch_size or (now - self._last_flush) >= self.flush_interval_sec:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._pending:
+            return
+        for ev in self._pending:
+            self.db.add(ev)
+        self._pending.clear()
+        self._last_flush = time.monotonic()
+        self.db.commit()
+
+
 def _append_event(db: Session, job_id: str, seq: int, event_type: str, payload: str) -> None:
-    ev = JobEvent(
-        job_id=job_id,
-        seq=seq,
-        event_type=event_type,
-        payload=redact_sensitive(payload)[:4000],
-    )
-    db.add(ev)
-    db.commit()
+    batcher = _EventBatcher(db, job_id, batch_size=1)
+    batcher.add(seq, event_type, payload, force_flush=True)
 
 
 CHUNKABLE_TOOL_SIZES: dict[str, int] = {
@@ -215,6 +248,9 @@ def run_job_sync(job_id: str) -> None:
     db = SessionLocal()
     seq = 1
     work_dir = os.path.join(settings.WORK_DIR_BASE, job_id)
+    job = None
+    project = None
+    batcher: _EventBatcher | None = None
     try:
         job = db.query(Job).filter(Job.id == job_id).first()
         if not job:
@@ -222,6 +258,7 @@ def run_job_sync(job_id: str) -> None:
         if job.status in ("Cancelled", "Blocked"):
             return
 
+        batcher = _EventBatcher(db, job.id)
         project = db.query(Project).filter(Project.id == job.project_id).first()
         if not project or project.is_archived or project.status not in ("Draft", "Ready", "Active"):
             job.status = "Blocked"
@@ -244,12 +281,44 @@ def run_job_sync(job_id: str) -> None:
         registry = get_tool_registry()
         adapter = registry.get(job.tool_key)
 
-        _append_event(db, job.id, seq, "system", "Worker acquired job. Performing worker-side scope & policy revalidation...")
+        batcher.add(seq, "system", "Worker acquired job. Performing worker-side scope & policy revalidation...", force_flush=True)
         seq += 1
 
+        vault_secret_values: list[str] = []
         try:
+            runtime_cfg = dict(job.config_json or {})
+            auth_profile_id = str(runtime_cfg.pop("auth_profile_id", "") or "").strip()
+            if auth_profile_id:
+                prof = (
+                    db.query(AuthProfile)
+                    .filter(AuthProfile.id == auth_profile_id, AuthProfile.project_id == project.id)
+                    .first()
+                )
+                if not prof:
+                    raise ValueError("Referenced AuthVault profile was not found in this project.")
+                vault_hdrs = decrypt_auth_profile_record(prof, settings.POLEAXE_VAULT_KEY or settings.SECRET_KEY)
+                merged_headers: list[str] = []
+                existing_hdrs = runtime_cfg.get("custom_headers")
+                if isinstance(existing_hdrs, list):
+                    merged_headers.extend(str(h) for h in existing_hdrs)
+                elif isinstance(existing_hdrs, str) and existing_hdrs.strip():
+                    merged_headers.append(existing_hdrs)
+                for hk, hv in vault_hdrs.items():
+                    merged_headers.append(f"{hk}: {hv}")
+                    if isinstance(hv, str) and len(hv) >= 4:
+                        vault_secret_values.append(hv)
+                runtime_cfg["custom_headers"] = merged_headers
+                batcher.extra_secrets = list(vault_secret_values)
+                batcher.add(
+                    seq,
+                    "system",
+                    f"AuthVault profile '{prof.name}' injected into scanner runtime memory (headers redacted from logs).",
+                    force_flush=True,
+                )
+                seq += 1
+
             validated_cfg = adapter.validate_config(
-                config=job.config_json or {},
+                config=runtime_cfg,
                 targets=job.targets_json or [],
                 scope_engine=scope_engine,
                 explicit_approval=job.explicit_approval,
@@ -260,7 +329,7 @@ def run_job_sync(job_id: str) -> None:
             job.error_message = str(exc)
             job.ended_at = datetime.now(timezone.utc)
             db.commit()
-            _append_event(db, job.id, seq, "stderr", f"BLOCKED by Worker Scope Engine: {exc}")
+            batcher.add(seq, "stderr", f"BLOCKED by Worker Scope Engine: {exc}", force_flush=True)
             record_audit(
                 db,
                 actor="worker",
@@ -275,20 +344,30 @@ def run_job_sync(job_id: str) -> None:
         job.status = "Running"
         job.started_at = datetime.now(timezone.utc)
         job.progress = 10
-        job.command_preview = adapter.format_command_preview(argv)
+        job.command_preview = redact_sensitive(adapter.format_command_preview(argv), vault_secret_values)
         db.commit()
-        _append_event(db, job.id, seq, "status", f"Running: {job.command_preview}")
+        batcher.add(seq, "status", f"Running: {job.command_preview}", force_flush=True)
         seq += 1
 
         def on_log(stream: str, line: str):
             nonlocal seq
-            _append_event(db, job.id, seq, stream, line)
+            assert batcher is not None
+            batcher.add(seq, stream, line)
             seq += 1
 
+        last_cancel_check = 0.0
+        cached_cancelled = False
+
         def is_cancelled() -> bool:
+            nonlocal last_cancel_check, cached_cancelled
+            now = time.monotonic()
+            if (now - last_cancel_check) < 1.5:
+                return cached_cancelled
+            last_cancel_check = now
             db.expire(job)
             fresh = db.query(Job.status).filter(Job.id == job.id).first()
-            return bool(fresh and fresh[0] == "Cancelled")
+            cached_cancelled = bool(fresh and fresh[0] == "Cancelled")
+            return cached_cancelled
 
         egress_env = register_egress_session(
             job_id=job.id,
@@ -301,12 +380,11 @@ def run_job_sync(job_id: str) -> None:
             allowed_lab_cidrs=str(getattr(settings, "ALLOWED_LAB_CIDRS", "") or ""),
         )
         if egress_env:
-            _append_event(
-                db,
-                job.id,
+            batcher.add(
                 seq,
                 "system",
                 "Egress Gateway session registered (fail-closed DNS pinning & SSRF guard active).",
+                force_flush=True,
             )
             seq += 1
 
@@ -316,12 +394,11 @@ def run_job_sync(job_id: str) -> None:
             chunks = [list(job.targets_json or [])]
         total_chunks = len(chunks)
         if total_chunks > 1:
-            _append_event(
-                db,
-                job.id,
+            batcher.add(
                 seq,
                 "system",
                 f"Target chunking active: splitting {len(job.targets_json or [])} targets into {total_chunks} batches for resilient incremental ingestion.",
+                force_flush=True,
             )
             seq += 1
 
@@ -333,6 +410,7 @@ def run_job_sync(job_id: str) -> None:
         stderr_parts: list[str] = []
         total_duration = 0.0
         timed_out_chunks = 0
+        failed_chunks = 0
         cancelled = False
         binary_missing = False
         last_exit_code = 0
@@ -350,12 +428,11 @@ def run_job_sync(job_id: str) -> None:
                 else:
                     chunk_dir = os.path.join(work_dir, f"chunk_{idx:03d}")
                     chunk_argv = adapter.build_argv(validated_cfg, chunk_targets, chunk_dir)
-                    _append_event(
-                        db,
-                        job.id,
+                    batcher.add(
                         seq,
                         "status",
                         f"Executing batch {idx}/{total_chunks} ({len(chunk_targets)} targets)...",
+                        force_flush=True,
                     )
                     seq += 1
 
@@ -370,8 +447,10 @@ def run_job_sync(job_id: str) -> None:
                     on_log=on_log,
                     is_cancelled=is_cancelled,
                     repositories_dir=settings.REPOSITORIES_DIR,
+                    extra_redact_values=vault_secret_values,
                 )
                 chunk_res = adapter.execute(chunk_argv, ctx)
+                batcher.flush()
                 total_duration += float(chunk_res.duration_seconds or 0.0)
                 last_exit_code = chunk_res.exit_code
                 if chunk_res.stderr:
@@ -401,33 +480,35 @@ def run_job_sync(job_id: str) -> None:
                     break
                 if chunk_res.binary_missing:
                     binary_missing = True
+                    failed_chunks += 1
                     break
                 if chunk_res.timed_out:
                     timed_out_chunks += 1
-                    _append_event(
-                        db,
-                        job.id,
+                    batcher.add(
                         seq,
                         "stderr",
                         f"Batch {idx}/{total_chunks} exceeded {timeout_sec}s timeout; partial results preserved (+{c_assets} assets, +{c_findings} findings).",
+                        force_flush=True,
                     )
                     seq += 1
                     continue
+                if chunk_res.exit_code != 0:
+                    failed_chunks += 1
                 if total_chunks > 1:
-                    _append_event(
-                        db,
-                        job.id,
+                    batcher.add(
                         seq,
                         "status",
-                        f"Batch {idx}/{total_chunks} completed (+{c_assets} assets, +{c_findings} findings).",
+                        f"Batch {idx}/{total_chunks} completed (exit={chunk_res.exit_code}, +{c_assets} assets, +{c_findings} findings).",
+                        force_flush=True,
                     )
                     seq += 1
         finally:
             if egress_env:
                 revoke_egress_session(job.id)
 
-        combined_stdout = "\n".join(stdout_parts)
-        combined_stderr = "\n".join(stderr_parts)
+        batcher.flush()
+        combined_stdout = redact_sensitive("\n".join(stdout_parts), vault_secret_values)
+        combined_stderr = redact_sensitive("\n".join(stderr_parts), vault_secret_values)
         raw_blob = f"=== COMMAND ===\n{job.command_preview}\n\n=== STDOUT ===\n{combined_stdout}\n\n=== STDERR ===\n{combined_stderr}\n".encode("utf-8")
         raw_key = f"projects/{project.id}/jobs/{job.id}/raw_output.log"
         sha256, size_bytes = storage_service.put_bytes(raw_key, raw_blob, "text/plain")
@@ -468,20 +549,20 @@ def run_job_sync(job_id: str) -> None:
                 f"Exceeded timeout of {timeout_sec}s{batch_info} "
                 f"(partial results preserved: +{assets_added} assets, +{findings_added} findings)."
             )
-        elif binary_missing or last_exit_code != 0:
+        elif binary_missing or failed_chunks > 0 or last_exit_code != 0:
             job.status = "Failed"
-            job.error_message = last_stderr[:500] or f"Process exited with code {last_exit_code}"
+            fail_note = f" ({failed_chunks}/{total_chunks} batches failed)" if total_chunks > 1 and failed_chunks > 0 else ""
+            job.error_message = (last_stderr[:420] or f"Process exited with code {last_exit_code}") + fail_note
         else:
             job.status = "Completed"
 
         db.commit()
         duration_rounded = round(total_duration, 2)
-        _append_event(
-            db,
-            job.id,
+        batcher.add(
             seq,
             "status",
             f"Finished with status={job.status} (exit={last_exit_code}, duration={duration_rounded}s, batches={total_chunks}, assets=+{assets_added}, findings=+{findings_added})",
+            force_flush=True,
         )
         record_audit(
             db,
@@ -497,6 +578,7 @@ def run_job_sync(job_id: str) -> None:
             meta={
                 "tool": job.tool_key,
                 "batches": total_chunks,
+                "failed_batches": failed_chunks,
                 "timed_out_batches": timed_out_chunks,
                 "assets_added": assets_added,
                 "findings_added": findings_added,
@@ -511,6 +593,26 @@ def run_job_sync(job_id: str) -> None:
             findings_added=findings_added,
             new_findings=new_finding_summaries,
         )
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            db.rollback()
+        if job is not None:
+            with contextlib.suppress(Exception):
+                job.status = "Failed"
+                job.error_message = redact_sensitive(str(exc))[:500]
+                job.ended_at = datetime.now(timezone.utc)
+                if batcher is not None:
+                    batcher.add(seq, "stderr", f"Worker error: {redact_sensitive(str(exc))}", force_flush=True)
+                db.commit()
+                record_audit(
+                    db,
+                    actor="worker",
+                    action="job.failed",
+                    project_id=project.id if project else job.project_id,
+                    target_ref=job.id,
+                    result="failed",
+                    meta={"error": redact_sensitive(str(exc))[:300]},
+                )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
         db.close()

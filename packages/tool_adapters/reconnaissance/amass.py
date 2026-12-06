@@ -62,13 +62,21 @@ class AmassAdapter(ToolAdapter):
             "timeout_seconds": timeout_min * 60 + 30,
         }
 
+    @staticmethod
+    def _clean_domain_target(target: str) -> str:
+        raw = target.strip()
+        if not raw:
+            return ""
+        from urllib.parse import urlparse
+        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+        host = (parsed.hostname or raw.split("/", 1)[0]).strip().lower().rstrip(".")
+        while host.startswith("*."):
+            host = host[2:]
+        return host
+
     def build_argv(self, validated_config: Dict[str, Any], targets: List[str], work_dir: str) -> List[str]:
         os.makedirs(work_dir, exist_ok=True)
-        clean_domains = [
-            t.strip().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0].lstrip("*.")
-            for t in targets
-            if t.strip()
-        ]
+        clean_domains = [d for t in targets if (d := self._clean_domain_target(t))]
         argv = [
             self.binary_name,
             "enum",
@@ -94,7 +102,7 @@ class AmassAdapter(ToolAdapter):
                             canonical_value=match,
                             source_tool="amass",
                             confidence="medium",
-                            metadata={"mode": "passive"},
+                            metadata={"mode": "enum"},
                         )
                     )
         return {"assets": assets, "findings": []}

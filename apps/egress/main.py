@@ -16,11 +16,19 @@ async def _serve() -> None:
     registry = EgressSessionRegistry()
     engine = EgressPolicyEngine(registry=registry)
     proxy = EgressForwardProxy(policy_engine=engine)
+    env_mode = os.environ.get("ENVIRONMENT", "production").strip().lower()
+    allow_insecure = os.environ.get("EGRESS_ALLOW_INSECURE_CONTROL", "false").strip().lower() in ("1", "true", "yes")
     control_secret = os.environ.get("EGRESS_CONTROL_SECRET", "").strip() or None
+    require_secret = env_mode == "production" and not allow_insecure
+    if require_secret and (not control_secret or "REPLACE_WITH" in control_secret or len(control_secret) < 16):
+        raise RuntimeError(
+            "Fail-closed: EGRESS_CONTROL_SECRET must be a strong secret (>=16 chars) in production."
+        )
     control_app = create_egress_control_app(
         registry=registry,
         proxy=proxy,
         control_secret=control_secret,
+        require_secret=require_secret,
     )
 
     @control_app.get("/internal/health")

@@ -1,8 +1,8 @@
 "use client";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, CheckCircle2, Database, Eye, Play, ShieldAlert, Terminal, Trash2 } from "lucide-react";
-import { apiFetch, listProjectAssets } from "@/lib/api";
+import { AlertTriangle, CheckCircle2, Database, Eye, KeyRound, Play, ShieldAlert, Terminal, Trash2 } from "lucide-react";
+import { AuthProfileItem, apiFetch, listAuthProfiles, listProjectAssets } from "@/lib/api";
 
 interface ToolDef {
   tool_key: string;
@@ -23,11 +23,15 @@ interface ToolDef {
 
 const PASSIVE_WILDCARD_TOOLS = new Set(["subfinder", "amass", "gau"]);
 const PARAM_VALIDATION_TOOLS = new Set(["sqlmap_limited", "dalfox"]);
+const AUTH_VAULT_TOOLS = new Set(["httpx", "katana", "nuclei", "ffuf", "dalfox", "sqlmap_limited"]);
+const NUCLEI_APPROVAL_TAGS = new Set(["takeover", "default-login", "rce", "sqli", "ssrf"]);
 
 export default function ToolRunnerPanel({ category }: { category: "reconnaissance" | "scanning" | "validation" }) {
   const router = useRouter();
   const [projects, setProjects] = useState<any[]>([]);
   const [projectId, setProjectId] = useState<string>("");
+  const [authProfiles, setAuthProfiles] = useState<AuthProfileItem[]>([]);
+  const [authProfileId, setAuthProfileId] = useState<string>("");
   const [tools, setTools] = useState<ToolDef[]>([]);
   const [selectedTool, setSelectedTool] = useState<ToolDef | null>(null);
   const [preset, setPreset] = useState<string>("");
@@ -57,6 +61,10 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
 
   useEffect(() => {
     if (!projectId) return;
+    setAuthProfileId("");
+    listAuthProfiles(projectId)
+      .then((rows) => setAuthProfiles((rows || []).filter((r) => !r.expired)))
+      .catch(() => setAuthProfiles([]));
     apiFetch(`/projects/${projectId}/scope`)
       .then((s) => {
         setScopes(s);
@@ -84,6 +92,24 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
     setApprovalId("");
   };
 
+  const needsDynamicApproval = useMemo(() => {
+    if (!selectedTool) return false;
+    if (selectedTool.requires_explicit_approval) return true;
+    if (selectedTool.tool_key === "amass" && config.passive === false) return true;
+    if (selectedTool.tool_key === "nuclei") {
+      if (Boolean(config.enable_oob)) return true;
+      const rawTags = config.tags;
+      const tagsList: string[] = Array.isArray(rawTags)
+        ? rawTags.map((t) => String(t).trim().toLowerCase())
+        : String(rawTags || "")
+            .split(",")
+            .map((t) => t.trim().toLowerCase())
+            .filter(Boolean);
+      if (tagsList.some((t) => NUCLEI_APPROVAL_TAGS.has(t))) return true;
+    }
+    return false;
+  }, [selectedTool, config]);
+
   const getTargetsList = () =>
     targetsText
       .split(/\r?\n|,/)
@@ -97,7 +123,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
     setFeedMsg("");
     try {
       const isSingleTarget = ["ffuf", "gau", "dalfox", "sqlmap_limited"].includes(selectedTool.tool_key);
-      const limit = isSingleTarget ? 1 : mode === "live" ? 100 : 200;
+      const limit = isSingleTarget ? 1 : mode === "live" ? 250 : 500;
       const rows = await listProjectAssets(projectId, {
         scope_status: "in_scope",
         ...(mode === "live" ? { live_only: true } : {}),
@@ -127,11 +153,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
   };
 
   const ensureServerApproval = async (): Promise<string | undefined> => {
-    if (!selectedTool) return undefined;
-    const needsApproval =
-      selectedTool.requires_explicit_approval ||
-      (selectedTool.tool_key === "amass" && config.passive === false);
-    if (!needsApproval) return undefined;
+    if (!selectedTool || !needsDynamicApproval) return undefined;
     if (!explicitApproval) {
       throw new Error("Check the operator authorization box before requesting server-side approval.");
     }
@@ -148,6 +170,8 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
     return appRes.approval_id;
   };
 
+  const supportsAuthVault = Boolean(selectedTool && AUTH_VAULT_TOOLS.has(selectedTool.tool_key));
+
   const handlePreview = async () => {
     if (!selectedTool || !projectId) return;
     setError("");
@@ -163,6 +187,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
           config,
           explicit_approval: explicitApproval,
           approval_id: srvApprovalId,
+          ...(supportsAuthVault && authProfileId ? { auth_profile_id: authProfileId } : {}),
         }),
       });
       setPreviewCmd(res.command_preview);
@@ -189,6 +214,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
           config,
           explicit_approval: explicitApproval,
           approval_id: srvApprovalId,
+          ...(supportsAuthVault && authProfileId ? { auth_profile_id: authProfileId } : {}),
         }),
       });
       setApprovalId("");
@@ -251,7 +277,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
             <div>
               <h2 className="text-lg font-semibold text-px-text">{selectedTool.name} Configuration</h2>
               <p className="text-xs text-px-muted mt-0.5">
-                License: {selectedTool.license} • Adapter v{selectedTool.adapter_version || "1.0.6"} • Executed via argument array (
+                License: {selectedTool.license} • Adapter v{selectedTool.adapter_version || "1.0.7"} • Executed via argument array (
                 <code className="font-mono text-px-accent">shell=False</code>)
               </p>
             </div>
@@ -378,6 +404,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                   onChange={(e) => {
                     const pKey = e.target.value;
                     setPreset(pKey);
+                    setApprovalId("");
                     const pObj = selectedTool.presets[pKey];
                     if (pObj) {
                       const { label: _l, impact: _i, ...presetParams } = pObj;
@@ -398,6 +425,29 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                   </p>
                 )}
               </div>
+
+              {supportsAuthVault && (
+                <div>
+                  <label className="block text-xs font-medium text-px-muted mb-1 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-px-accent" /> AuthVault Authenticated Session (Optional)
+                  </label>
+                  <select
+                    className="px-input pr-8 text-xs"
+                    value={authProfileId}
+                    onChange={(e) => setAuthProfileId(e.target.value)}
+                  >
+                    <option value="">No AuthVault Profile (Unauthenticated / Custom Headers Only)</option>
+                    {authProfiles.map((ap) => (
+                      <option key={ap.id} value={ap.id}>
+                        Vault: {ap.name} ({ap.header_names.join(", ")})
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-px-muted mt-1">
+                    Credentials are decrypted only in worker memory at runtime and automatically redacted from logs &amp; evidence.
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="space-y-3">
@@ -409,7 +459,10 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                       <input
                         type="checkbox"
                         checked={Boolean(config[field.name])}
-                        onChange={(e) => setConfig({ ...config, [field.name]: e.target.checked })}
+                        onChange={(e) => {
+                          setConfig({ ...config, [field.name]: e.target.checked });
+                          setApprovalId("");
+                        }}
                         className="rounded border-px-border bg-px-bg text-px-accent"
                       />
                       Enabled
@@ -417,8 +470,11 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                   ) : field.type === "select" ? (
                     <select
                       className="px-input pr-8"
-                      value={config[field.name] ?? field.default}
-                      onChange={(e) => setConfig({ ...config, [field.name]: e.target.value })}
+                      value={String(config[field.name] ?? field.default)}
+                      onChange={(e) => {
+                        setConfig({ ...config, [field.name]: e.target.value });
+                        setApprovalId("");
+                      }}
                     >
                       {field.options.map((opt: string) => (
                         <option key={opt} value={opt}>
@@ -438,6 +494,7 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                             onClick={() => {
                               const next = checked ? arr.filter((x) => x !== opt) : [...arr, opt];
                               setConfig({ ...config, [field.name]: next });
+                              setApprovalId("");
                             }}
                             className={`px-2.5 py-1 rounded-md text-xs font-mono uppercase border ${
                               checked
@@ -455,7 +512,10 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                       type="text"
                       className="px-input font-mono text-xs"
                       value={Array.isArray(config[field.name]) ? config[field.name].join(",") : config[field.name] || ""}
-                      onChange={(e) => setConfig({ ...config, [field.name]: e.target.value })}
+                      onChange={(e) => {
+                        setConfig({ ...config, [field.name]: e.target.value });
+                        setApprovalId("");
+                      }}
                     />
                   ) : (
                     <input
@@ -464,12 +524,13 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
                       max={field.max}
                       className="px-input font-mono text-xs"
                       value={config[field.name] ?? ""}
-                      onChange={(e) =>
+                      onChange={(e) => {
                         setConfig({
                           ...config,
                           [field.name]: field.type === "number" ? Number(e.target.value) : e.target.value,
-                        })
-                      }
+                        });
+                        setApprovalId("");
+                      }}
                     />
                   )}
                 </div>
@@ -477,14 +538,15 @@ export default function ToolRunnerPanel({ category }: { category: "reconnaissanc
             </div>
           </div>
 
-          {selectedTool.requires_explicit_approval && (
+          {needsDynamicApproval && (
             <div className="p-4 rounded-lg bg-px-danger/10 border border-px-danger/40 flex items-start gap-3">
               <ShieldAlert className="w-5 h-5 text-px-danger shrink-0 mt-0.5" />
               <div className="space-y-2 text-xs flex-1">
                 <div className="font-semibold text-px-danger">Explicit Operator Approval Required</div>
                 <p className="text-px-text/90">
-                  This validation profile performs active non-destructive probing. Confirm that target ownership,
-                  scope boundaries, and Rules of Engagement explicitly permit this test.
+                  This configuration enables active high-impact probing (e.g. validation exploits, Amass active mode,
+                  Nuclei high-value tags like takeover/rce/sqli/ssrf, or OOB/Interactsh callbacks). Confirm that target
+                  authorization and Rules of Engagement explicitly permit this test.
                 </p>
                 <div className="space-y-2">
                   <input

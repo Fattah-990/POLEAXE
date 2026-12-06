@@ -17,7 +17,7 @@ from packages.tool_adapters.base import (
     parse_custom_headers,
 )
 
-PARAM_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+PARAM_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$")
 
 
 class SqlmapLimitedAdapter(ToolAdapter):
@@ -25,10 +25,10 @@ class SqlmapLimitedAdapter(ToolAdapter):
     name = "SQLmap (Controlled Validation)"
     category = "validation"
     binary_name = "sqlmap"
-    adapter_version = "1.0.0"
+    adapter_version = "1.0.7"
     risk_class = "high"
     requires_explicit_approval = True
-    description = "Non-destructive SQL injection confirmation (Level 1, Risk 1 only). Destructive, shell, and data-dump flags are permanently disabled."
+    description = "Non-destructive SQL injection confirmation (Risk 1; Level 1–2; Boolean/Error/Time/UNION). Destructive, shell, and data-dump flags are permanently disabled."
     official_source = "https://github.com/sqlmapproject/sqlmap"
     license = "GPL-2.0"
     default_preset = "poc-detect-only"
@@ -36,20 +36,29 @@ class SqlmapLimitedAdapter(ToolAdapter):
     def get_presets(self) -> Dict[str, Dict[str, Any]]:
         return {
             "poc-detect-only": {
-                "label": "Non-Destructive Detection Only (Risk 1, Level 1)",
-                "impact": "Sends minimal boolean/error probe payloads (B/E) to verify SQLi indicator without dumping tables or writing files.",
+                "label": "Fast Safe Detection (Risk 1, Level 1, B/E)",
+                "impact": "Minimal boolean/error probe payloads to verify SQLi without dumping data or writing files.",
                 "level": 1,
                 "risk": 1,
                 "technique": "BE",
                 "timeout_seconds": 180,
-            }
+            },
+            "blind-and-union-safe": {
+                "label": "Comprehensive Safe Detection (Risk 1, Level 2, B/E/U/T)",
+                "impact": "Includes Time-based Blind (T), UNION (U), and Cookie/Header testing (Level 2) while keeping Risk 1 non-destructive.",
+                "level": 2,
+                "risk": 1,
+                "technique": "BEUT",
+                "timeout_seconds": 300,
+            },
         }
 
     def get_schema(self) -> Dict[str, Any]:
         return {
             "fields": [
                 {"name": "parameter", "label": "Target Query Parameter Name (Optional)", "type": "text", "default": ""},
-                {"name": "technique", "label": "Allowed Techniques (B=Boolean, E=Error)", "type": "select", "options": ["B", "E", "BE"], "default": "BE"},
+                {"name": "technique", "label": "Allowed Techniques (B=Boolean, E=Error, U=Union, T=Time)", "type": "select", "options": ["B", "E", "BE", "BET", "BEUT"], "default": "BE"},
+                {"name": "level", "label": "Detection Level (1=Query/Body, 2=+Cookies/Headers)", "type": "select", "options": ["1", "2"], "default": "1"},
                 {"name": "delay", "label": "Delay Between Requests (seconds)", "type": "number", "min": 1, "max": 5, "default": 1},
                 {"name": "custom_headers", "label": "Custom RoE / Auth Headers (Optional, e.g. X-Bug-Bounty: handle;; Cookie: ...)", "type": "text", "default": ""},
             ]
@@ -74,9 +83,15 @@ class SqlmapLimitedAdapter(ToolAdapter):
         if param and not PARAM_RE.match(param):
             raise ValueError("Invalid parameter name.")
 
-        technique = str(config.get("technique", "BE")).upper()
-        if technique not in {"B", "E", "BE"}:
-            raise ValueError("Only non-intrusive techniques B, E, or BE are permitted in POLEAXE 1.0.")
+        presets = self.get_presets()
+        preset = presets.get(config.get("preset", self.default_preset), presets[self.default_preset])
+        technique = str(config.get("technique", preset["technique"])).upper()
+        if technique not in {"B", "E", "BE", "BET", "BEUT"}:
+            raise ValueError("Only non-destructive techniques B, E, BE, BET, or BEUT are permitted.")
+
+        level = int(config.get("level", preset["level"]))
+        if level not in (1, 2):
+            raise ValueError("level must be 1 or 2.")
 
         delay = int(config.get("delay", 1))
         if not (1 <= delay <= 5):
@@ -88,9 +103,9 @@ class SqlmapLimitedAdapter(ToolAdapter):
             "technique": technique,
             "delay": delay,
             "custom_headers": custom_headers,
-            "level": 1,
+            "level": level,
             "risk": 1,
-            "timeout_seconds": 180,
+            "timeout_seconds": preset["timeout_seconds"],
         }
 
     def build_argv(self, validated_config: Dict[str, Any], targets: List[str], work_dir: str) -> List[str]:
@@ -101,7 +116,7 @@ class SqlmapLimitedAdapter(ToolAdapter):
             self.binary_name,
             "-u", targets[0],
             "--batch",
-            "--level=1",
+            f"--level={validated_config['level']}",
             "--risk=1",
             f"--technique={validated_config['technique']}",
             f"--delay={validated_config['delay']}",
@@ -125,7 +140,8 @@ class SqlmapLimitedAdapter(ToolAdapter):
             tfile = os.path.join(work_dir, "sqlmap_target.txt")
             if os.path.exists(tfile):
                 try:
-                    target_url = open(tfile, "r", encoding="utf-8").read().strip()
+                    with open(tfile, "r", encoding="utf-8") as tf:
+                        target_url = tf.read().strip()
                 except OSError:
                     target_url = ""
             parsed_host = (urlparse(target_url).hostname or "") if target_url else ""

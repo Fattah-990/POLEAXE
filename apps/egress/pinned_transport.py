@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpcore
 import httpx
@@ -8,6 +8,15 @@ import httpx
 from apps.egress.policy import EgressPolicyEngine, EgressPolicyError
 
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+SENSITIVE_REDIRECT_HEADERS = {"authorization", "cookie", "proxy-authorization"}
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    p = urlparse(url)
+    scheme = (p.scheme or "http").lower()
+    host = (p.hostname or "").lower().rstrip(".")
+    port = p.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
 
 
 class PinnedHTTPTransport(httpx.BaseTransport):
@@ -103,6 +112,7 @@ class IsolatedReplayClient:
         current_url = url
         current_method = method.upper()
         current_content = content
+        current_headers = dict(headers) if headers else None
 
         for hop in range(max_redirects + 1):
             if not isinstance(self._transport, PinnedHTTPTransport):
@@ -110,7 +120,7 @@ class IsolatedReplayClient:
             resp = self._client.request(
                 current_method,
                 current_url,
-                headers=headers,
+                headers=current_headers,
                 content=current_content,
             )
             if resp.status_code not in REDIRECT_STATUS_CODES:
@@ -123,7 +133,12 @@ class IsolatedReplayClient:
             if hop >= max_redirects:
                 raise EgressPolicyError(f"Jumlah redirect melebihi batas maksimum ({max_redirects})")
 
-            current_url = urljoin(current_url, location)
+            next_url = urljoin(current_url, location)
+            if current_headers and _origin_tuple(next_url) != _origin_tuple(current_url):
+                current_headers = {
+                    k: v for k, v in current_headers.items() if k.lower() not in SENSITIVE_REDIRECT_HEADERS
+                }
+            current_url = next_url
             if resp.status_code == 303:
                 current_method = "GET"
                 current_content = None

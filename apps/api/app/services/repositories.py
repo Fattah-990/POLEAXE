@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -43,6 +44,17 @@ CURATED_REPOS = [
 
 CURATED_REPO_MAP = {item["name"]: item for item in CURATED_REPOS}
 CURATED_REPO_NAMES = frozenset(CURATED_REPO_MAP.keys())
+_SYNC_LOCKS_GUARD = threading.Lock()
+_SYNC_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_repo_lock(repo_name: str) -> threading.Lock:
+    with _SYNC_LOCKS_GUARD:
+        lock = _SYNC_LOCKS.get(repo_name)
+        if lock is None:
+            lock = threading.Lock()
+            _SYNC_LOCKS[repo_name] = lock
+        return lock
 
 
 def _resolve_repo_root(repo_name: str) -> Path:
@@ -149,14 +161,15 @@ def sync_repository(db: Session, repo_name: str) -> Dict[str, Any]:
 
     repo_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if (repo_path / ".git").exists():
-        cmd = ["git", "-C", str(repo_path), "pull", "--ff-only", "--depth", "1"]
-    else:
-        cmd = ["git", "clone", "--depth", "1", "--", meta["source_url"], str(repo_path)]
+    with _get_repo_lock(meta["name"]):
+        if (repo_path / ".git").exists():
+            cmd = ["git", "-C", str(repo_path), "pull", "--ff-only", "--depth", "1"]
+        else:
+            cmd = ["git", "clone", "--depth", "1", "--", meta["source_url"], str(repo_path)]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, shell=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Git sync failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, shell=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Git sync failed: {proc.stderr.strip() or proc.stdout.strip()}")
 
     commit = _get_git_commit(repo_path)
     rec.pinned_commit = commit

@@ -32,7 +32,8 @@ class User(Base):
     password_hash = Column(Text, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     mfa_enabled = Column(Boolean, default=False, nullable=False)
-    totp_secret = Column(String(64), nullable=True)
+    totp_secret = Column(Text, nullable=True)
+    token_version = Column(Integer, default=1, nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     workspaces = relationship("Workspace", back_populates="owner", cascade="all, delete-orphan")
@@ -289,6 +290,7 @@ class AuditEvent(Base):
     result = Column(String(32), default="success", nullable=False)
     correlation_id = Column(String(64), default=new_uuid, nullable=False)
     meta = Column(JSON, default=dict, nullable=False)
+    seq_no = Column(Integer, nullable=True, index=True)
     prev_hash = Column(String(64), default="GENESIS", nullable=False)
     event_hash = Column(String(64), default="", nullable=False, index=True)
     timestamp = Column(DateTime(timezone=True), default=utcnow, nullable=False, index=True)

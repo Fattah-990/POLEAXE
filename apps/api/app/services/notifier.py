@@ -1,10 +1,13 @@
 from __future__ import annotations
 from urllib.parse import urlparse
 
+import ipaddress
 import json
 import os
 import urllib.request
 from typing import Any, Iterable
+from packages.scope_engine.engine import BLOCKED_HOSTNAMES, is_ip_blocked
+from packages.tool_adapters.base import redact_sensitive
 
 SEVERITY_RANK: dict[str, int] = {
     "info": 0,
@@ -48,7 +51,18 @@ def build_webhook_payload(
         f"**[POLEAXE Alert]** Project: `{project_name}` | Tool: `{tool_key}` | Status: `{status}`",
         f"Job: `{job_id[:8]}` | New Assets: `+{assets_added}` | New Findings: `+{findings_added}`",
     ]
-    for f in highlighted_findings[:5]:
+    sanitized_findings = []
+    for f in highlighted_findings[:10]:
+        sf = dict(f)
+        if sf.get("title"):
+            sf["title"] = redact_sensitive(str(sf["title"]))[:120]
+        if sf.get("endpoint"):
+            sf["endpoint"] = redact_sensitive(str(sf["endpoint"]))[:160]
+        if sf.get("affected_asset"):
+            sf["affected_asset"] = redact_sensitive(str(sf["affected_asset"]))[:160]
+        sanitized_findings.append(sf)
+
+    for f in sanitized_findings[:5]:
         sev = str(f.get("severity", "info")).upper()
         title = str(f.get("title", "Untitled Finding"))[:100]
         target = str(f.get("endpoint") or f.get("affected_asset") or "-")[:120]
@@ -56,7 +70,7 @@ def build_webhook_payload(
     if len(highlighted_findings) > 5:
         lines.append(f"- _...and {len(highlighted_findings) - 5} more high-priority findings_")
 
-    summary_text = "\n".join(lines)
+    summary_text = redact_sensitive("\n".join(lines))
     parsed = urlparse(webhook_url or "")
     host = (parsed.hostname or "").lower()
 
@@ -72,9 +86,26 @@ def build_webhook_payload(
         "status": status,
         "assets_added": assets_added,
         "findings_added": findings_added,
-        "highlighted_findings": highlighted_findings[:10],
+        "highlighted_findings": sanitized_findings[:10],
         "text": summary_text,
     }
+
+
+def _is_safe_webhook_url(webhook_url: str) -> bool:
+    parsed = urlparse(webhook_url)
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in BLOCKED_HOSTNAMES or host.endswith(".localhost") or host.endswith(".internal"):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        blocked, _ = is_ip_blocked(host, allow_private=False)
+        if blocked:
+            return False
+    except ValueError:
+        pass
+    return True
 
 
 def send_job_alert(
@@ -87,7 +118,7 @@ def send_job_alert(
     new_findings: list[dict[str, Any]],
 ) -> bool:
     webhook_url = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
-    if not webhook_url:
+    if not webhook_url or not _is_safe_webhook_url(webhook_url):
         return False
 
     min_severity = os.environ.get("ALERT_MIN_SEVERITY", "high").strip().lower()

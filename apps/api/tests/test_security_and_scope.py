@@ -239,7 +239,7 @@ def test_f09_nuclei_blocks_dangerous_tags(dangerous_tag):
         nuclei.validate_config({"tags": [dangerous_tag]}, ["https://example.test"], engine)
 
 
-def test_f04_nuclei_enforces_ni_dr_and_pinned_templates():
+def test_f04_nuclei_enforces_ni_dr_and_pinned_templates(tmp_path):
     reg = get_tool_registry()
     nuclei = reg.get("nuclei")
     engine = ScopeEngine(
@@ -247,7 +247,7 @@ def test_f04_nuclei_enforces_ni_dr_and_pinned_templates():
         resolve_dns=False,
     )
     cfg = nuclei.validate_config({"tags": ["misconfig"], "severities": ["low", "medium"]}, ["https://example.test"], engine)
-    argv = nuclei.build_argv(cfg, ["https://example.test"], "/tmp/test_nuclei")
+    argv = nuclei.build_argv(cfg, ["https://example.test"], str(tmp_path / "test_nuclei"))
     assert argv[0] == "nuclei"
     assert "-ni" in argv
     assert "-dr" in argv
@@ -255,7 +255,7 @@ def test_f04_nuclei_enforces_ni_dr_and_pinned_templates():
     assert "-etags" in argv
 
 
-def test_sqlmap_requires_explicit_approval_and_blocks_destructive_options():
+def test_sqlmap_requires_explicit_approval_and_blocks_destructive_options(tmp_path):
     reg = get_tool_registry()
     sqlmap = reg.get("sqlmap_limited")
     engine = ScopeEngine(
@@ -266,7 +266,7 @@ def test_sqlmap_requires_explicit_approval_and_blocks_destructive_options():
         sqlmap.validate_config({}, ["https://example.test/item?id=1"], engine, explicit_approval=False)
 
     cfg = sqlmap.validate_config({"parameter": "id"}, ["https://example.test/item?id=1"], engine, explicit_approval=True)
-    argv = sqlmap.build_argv(cfg, ["https://example.test/item?id=1"], "/tmp/test_sqlmap")
+    argv = sqlmap.build_argv(cfg, ["https://example.test/item?id=1"], str(tmp_path / "test_sqlmap"))
     assert "--os-shell" not in argv
     assert "--dump-all" not in argv
     assert "--level=1" in argv
@@ -368,17 +368,17 @@ class _DummyPythonAdapter(ToolAdapter):
         return {"assets": [], "findings": []}
 
 
-def test_worker_nonblocking_timeout_without_newline():
+def test_worker_nonblocking_timeout_without_newline(tmp_path):
     adapter = _DummyPythonAdapter()
-    ctx = ExecutionContext(job_id="test-timeout", work_dir="/tmp/poleaxe_test_to", timeout_seconds=1)
+    ctx = ExecutionContext(job_id="test-timeout", work_dir=str(tmp_path / "poleaxe_test_to"), timeout_seconds=1)
     res = adapter.execute([sys.executable, "-c", "import time; time.sleep(10)"], ctx)
     assert res.timed_out is True
     assert res.duration_seconds < 4.5
 
 
-def test_worker_heavy_stderr_no_pipe_deadlock():
+def test_worker_heavy_stderr_no_pipe_deadlock(tmp_path):
     adapter = _DummyPythonAdapter()
-    ctx = ExecutionContext(job_id="test-stderr", work_dir="/tmp/poleaxe_test_err", timeout_seconds=10)
+    ctx = ExecutionContext(job_id="test-stderr", work_dir=str(tmp_path / "poleaxe_test_err"), timeout_seconds=10)
     code = "import sys; [sys.stderr.write('E'*200 + '\\n') for _ in range(900)]; print('DONE_OK')"
     res = adapter.execute([sys.executable, "-c", code], ctx)
     assert res.timed_out is False

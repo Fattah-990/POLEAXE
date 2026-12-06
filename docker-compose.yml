@@ -3,8 +3,8 @@ services:
     image: caddy:2.8-alpine
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
+      - "${POLEAXE_BIND_ADDR:-0.0.0.0}:80:80"
+      - "${POLEAXE_BIND_ADDR:-0.0.0.0}:443:443"
     environment:
       - POLEAXE_DOMAIN=${POLEAXE_DOMAIN:-:80}
     volumes:
@@ -31,6 +31,10 @@ services:
     restart: unless-stopped
     environment:
       - INTERNAL_API_URL=http://api:8000
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       api:
         condition: service_healthy
@@ -51,19 +55,23 @@ services:
     env_file:
       - .env
     environment:
-      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-poleaxe}:${POSTGRES_PASSWORD:-change_me_strong_db_pass}@postgres:5432/${POSTGRES_DB:-poleaxe}
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-poleaxe}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in .env}@postgres:5432/${POSTGRES_DB:-poleaxe}
       - REDIS_URL=redis://redis:6379/0
       - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
       - S3_ENDPOINT_URL=${S3_ENDPOINT_URL:-http://minio:9000}
       - S3_BUCKET=${S3_BUCKET:-poleaxe-evidence}
       - S3_ACCESS_KEY=${MINIO_ROOT_USER:-poleaxe_s3}
-      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD:-change_me_strong_s3_pass}
+      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required in .env}
       - REPOSITORIES_DIR=/data/repositories
       - EGRESS_CONTROL_URL=http://egress-gateway:8081
-      - EGRESS_CONTROL_SECRET=${EGRESS_CONTROL_SECRET:-}
+      - EGRESS_CONTROL_SECRET=${EGRESS_CONTROL_SECRET:?EGRESS_CONTROL_SECRET is required in .env}
     volumes:
       - poleaxe_storage:/data/storage
       - poleaxe_repos:/data/repositories
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -85,22 +93,24 @@ services:
     # Security Hardening: Do NOT pass full .env to worker (prevents JWT secret & admin password leakage)
     environment:
       - ENVIRONMENT=${ENVIRONMENT:-production}
-      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-poleaxe}:${POSTGRES_PASSWORD:-change_me_strong_db_pass}@postgres:5432/${POSTGRES_DB:-poleaxe}
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-poleaxe}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in .env}@postgres:5432/${POSTGRES_DB:-poleaxe}
       - REDIS_URL=redis://redis:6379/0
       - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
       - S3_ENDPOINT_URL=${S3_ENDPOINT_URL:-http://minio:9000}
       - S3_BUCKET=${S3_BUCKET:-poleaxe-evidence}
       - S3_ACCESS_KEY=${MINIO_ROOT_USER:-poleaxe_s3}
-      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD:-change_me_strong_s3_pass}
+      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required in .env}
+      - POLEAXE_VAULT_KEY=${POLEAXE_VAULT_KEY:-}
       - REPOSITORIES_DIR=/data/repositories
       - SCOPE_RESOLVE_DNS=${SCOPE_RESOLVE_DNS:-true}
       - ALLOW_PRIVATE_LAB=${ALLOW_PRIVATE_LAB:-false}
       - ALLOWED_LAB_CIDRS=${ALLOWED_LAB_CIDRS:-}
       - EGRESS_CONTROL_URL=http://egress-gateway:8081
       - EGRESS_PROXY_URL=http://egress-gateway:8080
-      - EGRESS_CONTROL_SECRET=${EGRESS_CONTROL_SECRET:-}
+      - EGRESS_CONTROL_SECRET=${EGRESS_CONTROL_SECRET:?EGRESS_CONTROL_SECRET is required in .env}
       - EGRESS_REQUIRED=${EGRESS_REQUIRED:-true}
       - TARGET_CHUNK_SIZE=${TARGET_CHUNK_SIZE:-}
+      - MAX_DISCOVERED_URLS=${MAX_DISCOVERED_URLS:-10000}
       - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
       - ALERT_MIN_SEVERITY=${ALERT_MIN_SEVERITY:-high}
       - ALERT_ON_NEW_ASSETS=${ALERT_ON_NEW_ASSETS:-false}
@@ -137,9 +147,10 @@ services:
     restart: unless-stopped
     command: ["python3", "-m", "apps.egress.main"]
     environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
       - EGRESS_PROXY_PORT=8080
       - EGRESS_CONTROL_PORT=8081
-      - EGRESS_CONTROL_SECRET=${EGRESS_CONTROL_SECRET:-}
+      - EGRESS_CONTROL_SECRET=${EGRESS_CONTROL_SECRET:?EGRESS_CONTROL_SECRET is required in .env}
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
@@ -161,7 +172,7 @@ services:
     environment:
       - POSTGRES_DB=${POSTGRES_DB:-poleaxe}
       - POSTGRES_USER=${POSTGRES_USER:-poleaxe}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-change_me_strong_db_pass}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -176,6 +187,8 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -185,20 +198,26 @@ services:
       - control_plane
 
   minio:
-    image: quay.io/minio/minio:latest
+    image: quay.io/minio/minio:RELEASE.2024-11-07T00-52-20Z
     profiles: ["s3"]
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
       - MINIO_ROOT_USER=${MINIO_ROOT_USER:-poleaxe_s3}
-      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-change_me_strong_s3_pass}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required in .env}
     volumes:
       - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
     networks:
       - control_plane
 
 volumes:
   postgres_data:
+  redis_data:
   minio_data:
   poleaxe_storage:
   poleaxe_repos:

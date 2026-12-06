@@ -31,6 +31,9 @@ IPV6_BLOCKED_NETWORKS = (
 
 ALWAYS_BLOCKED_METADATA = (
     ipaddress.ip_network("169.254.169.254/32"),
+    ipaddress.ip_network("169.254.170.2/32"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("192.0.0.192/32"),
     ipaddress.ip_network("fd00:ec2::254/128"),
 )
 
@@ -48,6 +51,7 @@ class ProjectEgressPolicy:
     allowed_schemes: tuple[str, ...] = ("http", "https")
     allowed_ports: tuple[int, ...] = (80, 443)
     project_lab_cidrs: tuple[str, ...] = ()
+    exclude_cidrs: tuple[str, ...] = ()
     per_host_rate_limit_req_per_sec: float = 10.0
     max_redirects: int = 5
 
@@ -66,18 +70,39 @@ class _SessionState:
     job_id: str
     policy: ProjectEgressPolicy
     revoked: bool = False
+    revoked_at: float | None = None
+    last_activity: float = field(default_factory=time.monotonic)
     host_tokens: dict[str, list[float]] = field(default_factory=dict)
 
 
 class EgressSessionRegistry:
-    """Menyimpan kebijakan aktif per job_id + mendukung emergency stop teardown."""
+    """Menyimpan kebijakan aktif per job_id + mendukung emergency stop teardown & TTL cleanup."""
 
-    def __init__(self) -> None:
+    def __init__(self, revoked_ttl_sec: float = 300.0, idle_ttl_sec: float = 7200.0) -> None:
         self._lock = threading.RLock()
         self._sessions: dict[str, _SessionState] = {}
+        self._revoked_ttl_sec = revoked_ttl_sec
+        self._idle_ttl_sec = idle_ttl_sec
+
+    def cleanup_expired(self) -> int:
+        now = time.monotonic()
+        removed = 0
+        with self._lock:
+            stale_ids = [
+                jid
+                for jid, st in self._sessions.items()
+                if (st.revoked and st.revoked_at is not None and (now - st.revoked_at) >= self._revoked_ttl_sec)
+                or (not st.revoked and (now - st.last_activity) >= self._idle_ttl_sec)
+            ]
+            for jid in stale_ids:
+                self._sessions.pop(jid, None)
+                removed += 1
+        return removed
 
     def register(self, job_id: str, policy: ProjectEgressPolicy) -> None:
         with self._lock:
+            if len(self._sessions) >= 64:
+                self.cleanup_expired()
             self._sessions[job_id] = _SessionState(job_id=job_id, policy=policy)
 
     def revoke_session(self, job_id: str) -> bool:
@@ -86,6 +111,8 @@ class EgressSessionRegistry:
             if not session:
                 return False
             session.revoked = True
+            session.revoked_at = time.monotonic()
+            session.host_tokens.clear()
             return True
 
     def get_active(self, job_id: str) -> _SessionState:
@@ -104,11 +131,18 @@ class EgressSessionRegistry:
             if limit <= 0:
                 raise EgressPolicyError("Rate limit per-host tidak valid")
             now = time.monotonic()
+            session.last_activity = now
             window = [t for t in session.host_tokens.get(host, []) if now - t < 1.0]
             if len(window) >= limit:
                 raise EgressPolicyError(f"Per-host rate budget terlampaui untuk {host}")
             window.append(now)
             session.host_tokens[host] = window
+            if len(session.host_tokens) > 256:
+                session.host_tokens = {
+                    h: [t for t in ts if now - t < 1.0]
+                    for h, ts in session.host_tokens.items()
+                    if any(now - t < 1.0 for t in ts)
+                }
 
 
 ResolverFn = Callable[[str, int], Iterable[str]]
@@ -149,11 +183,24 @@ class EgressPolicyEngine:
             ip_obj = ip_obj.ipv4_mapped
 
         for meta_net in ALWAYS_BLOCKED_METADATA:
-            if ip_obj in meta_net:
+            if ip_obj.version == meta_net.version and ip_obj in meta_net:
                 raise EgressPolicyError(f"Akses cloud metadata diblokir absolut: {ip_obj}")
 
-        project_lab_nets = [ipaddress.ip_network(c, strict=False) for c in policy.project_lab_cidrs]
-        if any(ip_obj in lab_net for lab_net in project_lab_nets):
+        for exc_cidr in policy.exclude_cidrs:
+            try:
+                exc_net = ipaddress.ip_network(exc_cidr, strict=False)
+            except ValueError as exc:
+                raise EgressPolicyError(f"Exclude CIDR tidak valid (fail-closed): {exc_cidr}") from exc
+            if ip_obj.version == exc_net.version and ip_obj in exc_net:
+                raise EgressPolicyError(f"IP tujuan masuk daftar hard-exclude CIDR ({exc_net}): {ip_obj}")
+
+        project_lab_nets = []
+        for c in policy.project_lab_cidrs:
+            try:
+                project_lab_nets.append(ipaddress.ip_network(c, strict=False))
+            except ValueError as exc:
+                raise EgressPolicyError(f"Lab CIDR tidak valid (fail-closed): {c}") from exc
+        if any(ip_obj.version == lab_net.version and ip_obj in lab_net for lab_net in project_lab_nets):
             return
 
         blocked = IPV4_BLOCKED_NETWORKS if isinstance(ip_obj, ipaddress.IPv4Address) else IPV6_BLOCKED_NETWORKS
@@ -162,6 +209,8 @@ class EgressPolicyEngine:
                 raise EgressPolicyError(f"Tujuan IP internal/terlarang diblokir: {ip_obj}")
 
     def validate_url(self, job_id: str, url: str) -> EgressDecision:
+        if any(ch in url for ch in ("\r", "\n", "\x00")):
+            raise EgressPolicyError("URL mengandung karakter kontrol terlarang")
         session = self.registry.get_active(job_id)
         policy = session.policy
 
@@ -198,10 +247,11 @@ class EgressPolicyEngine:
 
         self.registry.consume_host_budget(job_id, host)
 
+        pinned_ip = next((ip for ip in resolved_ips if ":" not in ip), resolved_ips[0])
         return EgressDecision(
             host=host,
             port=port,
             scheme=scheme,
-            pinned_ip=resolved_ips[0],
+            pinned_ip=pinned_ip,
             resolved_ips=tuple(resolved_ips),
         )

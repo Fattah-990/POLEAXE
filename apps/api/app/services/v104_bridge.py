@@ -88,7 +88,11 @@ def _record_tool_coverage(
         bus.record_endpoint_coverage(endpoint_key, capability=cap, risk_class=rc)
 
 
-def build_project_security_policy(db: Session, proj: Project) -> ProjectSecurityPolicy:
+def build_project_security_policy(
+    db: Session,
+    proj: Project,
+    mfa_verified: bool = False,
+) -> ProjectSecurityPolicy:
     now = datetime.now(timezone.utc)
     approvals = (
         db.query(JobApproval)
@@ -122,6 +126,7 @@ def build_project_security_policy(db: Session, proj: Project) -> ProjectSecurity
         mode=mode,
         approved_run_capabilities=tuple(sorted(approved_caps)),
         explicit_lab_authorization=(mode == EngagementMode.FULL_LAB_REDTEAM and bool(proj.authorization_confirmed)),
+        mfa_verified=bool(mfa_verified),
     )
 
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 from packages.scope_engine.engine import ScopeEngine
 from packages.tool_adapters.base import (
+    ExecutionContext,
     ExecutionResult,
     NormalizedFinding,
     ToolAdapter,
@@ -14,18 +15,22 @@ from packages.tool_adapters.base import (
 
 ALLOWED_SEVERITIES = {"info", "low", "medium", "high", "critical"}
 ALLOWED_TAGS_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
-BLOCKED_TAGS = {
+PERMANENTLY_BLOCKED_TAGS = {
     "dos",
+    "bruteforce",
     "fuzz",
     "intrusive",
     "code",
     "headless",
-    "bruteforce",
+}
+APPROVAL_REQUIRED_TAGS = {
+    "takeover",
     "default-login",
     "rce",
     "sqli",
-    "takeover",
+    "ssrf",
 }
+BLOCKED_TAGS = PERMANENTLY_BLOCKED_TAGS | APPROVAL_REQUIRED_TAGS
 
 
 class NucleiAdapter(ToolAdapter):
@@ -93,6 +98,7 @@ class NucleiAdapter(ToolAdapter):
                 {"name": "rate_limit", "label": "Rate Limit (req/sec)", "type": "number", "min": 1, "max": 50, "default": 10},
                 {"name": "concurrency", "label": "Concurrency", "type": "number", "min": 1, "max": 20, "default": 5},
                 {"name": "follow_host_redirects", "label": "Follow Same-Host Redirects (-fhr, Egress-Gated)", "type": "boolean", "default": False},
+                {"name": "enable_oob", "label": "Enable OOB / Interactsh Callback (Requires Approval)", "type": "boolean", "default": False},
                 {"name": "template_path", "label": "Custom Curated Template Path (Optional)", "type": "repo_file", "repo": "nuclei-templates", "default": ""},
                 {"name": "custom_headers", "label": "Custom RoE Headers (Optional, e.g. X-Bug-Bounty: handle;; Cookie: ...)", "type": "text", "default": ""},
             ]
@@ -133,8 +139,16 @@ class NucleiAdapter(ToolAdapter):
         for tag in tags:
             if not ALLOWED_TAGS_RE.match(tag):
                 raise ValueError(f"Invalid tag format: {tag}")
-            if tag in BLOCKED_TAGS:
+            if tag in PERMANENTLY_BLOCKED_TAGS:
                 raise ValueError(f"Tag '{tag}' is blocked by POLEAXE safety policy.")
+            if tag in APPROVAL_REQUIRED_TAGS and not explicit_approval:
+                raise ValueError(
+                    f"Tag '{tag}' requires explicit operator approval before execution."
+                )
+
+        enable_oob = bool(config.get("enable_oob", False))
+        if enable_oob and not explicit_approval:
+            raise ValueError("Enabling OOB / Interactsh requires explicit operator approval.")
 
         rate_limit = int(config.get("rate_limit", preset["rate_limit"]))
         concurrency = int(config.get("concurrency", preset["concurrency"]))
@@ -149,6 +163,11 @@ class NucleiAdapter(ToolAdapter):
 
         follow_host_redirects = bool(config.get("follow_host_redirects", preset.get("follow_host_redirects", False)))
         custom_headers = parse_custom_headers(config.get("custom_headers", ""))
+        effective_blocked_tags = (
+            set(PERMANENTLY_BLOCKED_TAGS)
+            if explicit_approval
+            else set(PERMANENTLY_BLOCKED_TAGS | APPROVAL_REQUIRED_TAGS)
+        )
 
         return {
             "severities": severities,
@@ -156,8 +175,10 @@ class NucleiAdapter(ToolAdapter):
             "rate_limit": rate_limit,
             "concurrency": concurrency,
             "follow_host_redirects": follow_host_redirects,
+            "enable_oob": enable_oob,
             "template_path": template_path,
             "custom_headers": custom_headers,
+            "blocked_tags": sorted(effective_blocked_tags),
             "timeout_seconds": preset["timeout_seconds"],
         }
 
@@ -172,11 +193,15 @@ class NucleiAdapter(ToolAdapter):
         pinned_tpl = self._resolve_pinned_template_path(validated_config.get("template_path", ""))
 
         redirect_flag = "-fhr" if validated_config.get("follow_host_redirects") else "-dr"
+        blocked_list = validated_config.get("blocked_tags") or sorted(BLOCKED_TAGS)
         argv = [
             self.binary_name,
             "-l", targets_file,
             "-t", pinned_tpl,
-            "-ni",
+        ]
+        if not validated_config.get("enable_oob"):
+            argv.append("-ni")
+        argv.extend([
             redirect_flag,
             "-jsonl",
             "-silent",
@@ -187,14 +212,29 @@ class NucleiAdapter(ToolAdapter):
             "-rl", str(validated_config["rate_limit"]),
             "-c", str(validated_config["concurrency"]),
             "-severity", ",".join(validated_config["severities"]),
-            "-etags", ",".join(sorted(BLOCKED_TAGS)),
+            "-etags", ",".join(blocked_list),
             "-disable-update-check",
-        ]
+        ])
         if validated_config.get("tags"):
             argv.extend(["-tags", ",".join(validated_config["tags"])])
         for hdr in validated_config.get("custom_headers", []):
             argv.extend(["-H", hdr])
         return argv
+
+    def execute(self, argv: List[str], ctx: ExecutionContext) -> ExecutionResult:
+        if "-t" in argv:
+            t_idx = argv.index("-t")
+            if t_idx + 1 < len(argv):
+                tpl_path = Path(argv[t_idx + 1])
+                if not tpl_path.exists():
+                    msg = (
+                        f"Nuclei templates directory not found at '{tpl_path}'. "
+                        "Open Repository Center and sync 'nuclei-templates' before running Nuclei."
+                    )
+                    if ctx.on_log:
+                        ctx.on_log("stderr", msg)
+                    return ExecutionResult(exit_code=2, stdout="", stderr=msg, duration_seconds=0.0)
+        return super().execute(argv, ctx)
 
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:
         findings: List[NormalizedFinding] = []

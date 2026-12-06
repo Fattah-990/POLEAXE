@@ -2,7 +2,7 @@ from __future__ import annotations
 from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ProjectStatus(str, Enum):
@@ -55,7 +55,7 @@ class LoginRequest(BaseModel):
 class RegisterRequest(BaseModel):
     email: str
     full_name: str = "Security Operator"
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=12, max_length=128)
 
 
 class MfaVerifyRequest(BaseModel):
@@ -86,14 +86,13 @@ class AuthProfileCreate(BaseModel):
 
 
 class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     email: str
     full_name: str
     mfa_enabled: bool
     created_at: datetime
-
-    class Config:
-        from_attributes = True
 
 
 class ProjectCreate(BaseModel):
@@ -153,6 +152,7 @@ class JobPreviewRequest(BaseModel):
     config: Dict[str, Any] = Field(default_factory=dict)
     explicit_approval: bool = False
     approval_id: Optional[str] = None
+    auth_profile_id: Optional[str] = None
 
 
 class JobCreateRequest(BaseModel):
@@ -162,6 +162,7 @@ class JobCreateRequest(BaseModel):
     config: Dict[str, Any] = Field(default_factory=dict)
     explicit_approval: bool = False
     approval_id: Optional[str] = None
+    auth_profile_id: Optional[str] = None
 
 
 class FindingCreate(BaseModel):
@@ -208,6 +209,22 @@ class ValidationReplayRequest(BaseModel):
     finding_id: Optional[str] = None
     evidence_title: str = ""
     auth_profile_id: Optional[str] = None
+
+
+class DifferentialAuthReplayRequest(BaseModel):
+    project_id: str
+    method: str = "GET"
+    url: str
+    primary_auth_profile_id: str
+    secondary_auth_profile_id: Optional[str] = None
+    include_unauthenticated: bool = True
+    headers: Dict[str, str] = Field(default_factory=dict)
+    body: str = ""
+    timeout_seconds: int = Field(default=10, ge=1, le=20)
+    confirm_state_changing: bool = False
+    save_as_evidence: bool = False
+    finding_id: Optional[str] = None
+    evidence_title: str = ""
 
 
 class ReportCreateRequest(BaseModel):

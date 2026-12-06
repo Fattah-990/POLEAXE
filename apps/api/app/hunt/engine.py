@@ -191,18 +191,47 @@ class HuntModeEngine:
                 perspective="surface_discovery",
             )
 
+        def _format_netloc(host_val: str, port_val: int, scheme_val: str) -> str:
+            host_disp = f"[{host_val}]" if ":" in host_val else host_val
+            if (scheme_val == "https" and port_val != 443) or (scheme_val == "http" and port_val != 80):
+                return f"{host_disp}:{port_val}"
+            return host_disp
+
+        hosts_with_findings = {
+            f.target_key.split(":", 2)[1]
+            for f in bus.findings.values()
+            if f.target_key.startswith("endpoint:")
+        }
+
+        def _exploitability_boost(host_val: str, path_val: str) -> int:
+            boost = 0
+            if len(bus.tool_runs_by_asset.get(host_val, set())) >= 2:
+                boost += 3
+            lp = path_val.lower()
+            if any(k in lp for k in ("/api/", "/graphql", "/v1/", "/v2/")):
+                boost += 3
+            if host_val in hosts_with_findings:
+                boost += 4
+            return boost
+
         # 2. Analisis parameter query dari multi-perspektif (Medium, High, Critical)
         for param in sorted(bus.parameters.values(), key=lambda p: p.canonical_dedup_key):
             pname = param.name.lower()
-            parts = param.endpoint_key.split(":", 4)
-            if len(parts) < 5:
-                continue
-            _, host, port_str, _, path = parts
-            port = int(port_str)
+            ep_obj = bus.endpoints.get(param.endpoint_key)
+            if ep_obj is not None:
+                host, port, path = ep_obj.host, ep_obj.port, ep_obj.path
+            else:
+                parts = param.endpoint_key.split(":", 4)
+                if len(parts) < 5 or not parts[2].isdigit():
+                    continue
+                _, host, port_str, _, path = parts
+                port = int(port_str)
+
             scheme = "https" if port == 443 else "http"
-            netloc = f"{host}:{port}" if (scheme == "https" and port != 443) or (scheme == "http" and port != 80) else host
+            netloc = _format_netloc(host, port, scheme)
             url = f"{scheme}://{netloc}{path}?{param.name}=POLEAXE_PROBE"
             ep_hash = int(hashlib.sha256(param.endpoint_key.encode("utf-8")).hexdigest()[:8], 16) % 10000
+            sig_boost = _exploitability_boost(host, path)
 
             if pname in SENSITIVE_PARAM_HINTS:
                 self._maybe_append(
@@ -213,7 +242,7 @@ class HuntModeEngine:
                     target_url=url,
                     capability="xss_targeted_validation",
                     reason=f"sensitive_query_parameter:{param.name}",
-                    priority=95,
+                    priority=min(100, 95 + sig_boost),
                     security_policy=security_policy,
                     scope_snapshot=scope_snapshot,
                     scope_engine=scope_engine,
@@ -233,7 +262,7 @@ class HuntModeEngine:
                     target_url=url,
                     capability="http_probe",
                     reason=f"idor_access_control_parameter:{param.name}",
-                    priority=88,
+                    priority=min(100, 88 + sig_boost),
                     security_policy=security_policy,
                     scope_snapshot=scope_snapshot,
                     scope_engine=scope_engine,
@@ -253,7 +282,7 @@ class HuntModeEngine:
                     target_url=url,
                     capability="http_probe",
                     reason=f"redirect_or_ssrf_parameter:{param.name}",
-                    priority=78,
+                    priority=min(100, 78 + sig_boost),
                     security_policy=security_policy,
                     scope_snapshot=scope_snapshot,
                     scope_engine=scope_engine,
@@ -273,7 +302,7 @@ class HuntModeEngine:
                     target_url=url,
                     capability="http_probe",
                     reason=f"critical_auth_boundary_parameter:{param.name}",
-                    priority=98,
+                    priority=min(100, 98 + sig_boost),
                     security_policy=security_policy,
                     scope_snapshot=scope_snapshot,
                     scope_engine=scope_engine,
@@ -287,11 +316,12 @@ class HuntModeEngine:
         # 3. Analisis path endpoint (Low recon & Medium misconfiguration)
         for ep in sorted(bus.endpoints.values(), key=lambda e: e.canonical_dedup_key):
             scheme = "https" if ep.port == 443 else "http"
-            netloc = f"{ep.host}:{ep.port}" if (scheme == "https" and ep.port != 443) or (scheme == "http" and ep.port != 80) else ep.host
+            netloc = _format_netloc(ep.host, ep.port, scheme)
             ep_url = f"{scheme}://{netloc}{ep.path}"
             ep_hash = int(hashlib.sha256(ep.canonical_dedup_key.encode("utf-8")).hexdigest()[:8], 16) % 10000
             lower_path = ep.path.lower()
             is_benign_well_known = any(lower_path.startswith(bp) for bp in BENIGN_WELL_KNOWN_PREFIXES)
+            sig_boost = _exploitability_boost(ep.host, ep.path)
 
             if (not is_benign_well_known) and any(hint in lower_path for hint in MISCONFIG_PATH_HINTS):
                 self._maybe_append(
@@ -302,7 +332,7 @@ class HuntModeEngine:
                     target_url=ep_url,
                     capability="http_probe",
                     reason=f"misconfig_or_debug_path:{ep.path}",
-                    priority=72,
+                    priority=min(100, 72 + sig_boost),
                     security_policy=security_policy,
                     scope_snapshot=scope_snapshot,
                     scope_engine=scope_engine,
@@ -321,7 +351,7 @@ class HuntModeEngine:
                     target_url=ep_url,
                     capability="historical_url_mining",
                     reason=f"sensitive_endpoint_path:{ep.path}",
-                    priority=70,
+                    priority=min(100, 70 + sig_boost),
                     security_policy=security_policy,
                     scope_snapshot=scope_snapshot,
                     scope_engine=scope_engine,

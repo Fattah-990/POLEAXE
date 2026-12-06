@@ -89,6 +89,8 @@ class NaabuAdapter(ToolAdapter):
             "-s", "c",
             "-top-ports", validated_config["top_ports"],
             "-rate", str(validated_config["rate_limit"]),
+            "-warm-up-time", "0",
+            "-retries", "1",
             "-json",
             "-silent",
             "-nc",

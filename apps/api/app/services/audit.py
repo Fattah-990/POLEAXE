@@ -4,7 +4,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 import threading
-from sqlalchemy import asc, desc, text
+from sqlalchemy import asc, case, desc, text
 
 _AUDIT_LOCK = threading.Lock()
 _AUDIT_PG_ADVISORY_KEY = 7461829301
@@ -41,6 +41,22 @@ def compute_audit_event_hash(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _redact_recursive(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_sensitive(value)
+    if isinstance(value, dict):
+        return {k: _redact_recursive(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_recursive(v) for v in value]
+    if isinstance(value, tuple):
+        return [_redact_recursive(v) for v in value]
+    return value
+
+
+def _seq_null_bucket():
+    return case((AuditEvent.seq_no.is_(None), 0), else_=1)
+
+
 def record_audit(
     db: Session,
     actor: str,
@@ -51,18 +67,25 @@ def record_audit(
     result: str = "success",
     meta: Optional[Dict[str, Any]] = None,
 ) -> AuditEvent:
-    safe_meta: Dict[str, Any] = {}
-    for k, v in (meta or {}).items():
-        safe_meta[k] = redact_sensitive(v) if isinstance(v, str) else v
-
+    safe_meta: Dict[str, Any] = _redact_recursive(meta or {})
     safe_target = redact_sensitive(target_ref)
     with _AUDIT_LOCK:
         bind = db.get_bind()
         if bind is not None and bind.dialect.name == "postgresql":
             db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _AUDIT_PG_ADVISORY_KEY})
 
-        last_ev = db.query(AuditEvent).order_by(desc(AuditEvent.timestamp), desc(AuditEvent.id)).first()
+        last_ev = (
+            db.query(AuditEvent)
+            .order_by(_seq_null_bucket().desc(), desc(AuditEvent.seq_no), desc(AuditEvent.timestamp), desc(AuditEvent.id))
+            .first()
+        )
         prev_hash = last_ev.event_hash if (last_ev and last_ev.event_hash) else "GENESIS"
+        if last_ev is None:
+            next_seq = 1
+        elif last_ev.seq_no is not None:
+            next_seq = int(last_ev.seq_no) + 1
+        else:
+            next_seq = db.query(AuditEvent).count() + 1
 
         event_id = new_uuid()
         now_dt = datetime.now(timezone.utc)
@@ -82,6 +105,7 @@ def record_audit(
 
         ev = AuditEvent(
             id=event_id,
+            seq_no=next_seq,
             owner_id=owner_id,
             project_id=project_id,
             actor=actor,
@@ -100,7 +124,11 @@ def record_audit(
 
 def verify_audit_chain(db: Session) -> Dict[str, Any]:
     """Cryptographically verify the SHA-256 hash chain across all AuditEvent rows."""
-    events = db.query(AuditEvent).order_by(asc(AuditEvent.timestamp), asc(AuditEvent.id)).all()
+    events = (
+        db.query(AuditEvent)
+        .order_by(_seq_null_bucket(), asc(AuditEvent.seq_no), asc(AuditEvent.timestamp), asc(AuditEvent.id))
+        .all()
+    )
     if not events:
         return {"valid": True, "checked_events": 0, "broken_event_id": None, "reason": "No audit events recorded yet."}
 

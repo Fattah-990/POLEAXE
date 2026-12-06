@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import tempfile
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
@@ -294,11 +295,16 @@ def _generate_project_candidates(
     db: Session,
     proj: Any,
     include_blocked: bool = False,
+    user: Optional[User] = None,
 ):
     bus, unprobed_assets = build_project_databus(db, proj)
     scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
     scope_engine = build_scope_engine_for_project(proj, scopes, resolve_dns=False)
-    security_policy = build_project_security_policy(db, proj)
+    security_policy = build_project_security_policy(
+        db,
+        proj,
+        mfa_verified=bool(user and getattr(user, "mfa_enabled", False)),
+    )
 
     registry = build_v104_plugin_registry()
     hunt = HuntModeEngine(registry=registry, policy_engine=PolicyEngine())
@@ -353,7 +359,7 @@ def get_v104_hunt_candidates(
 ):
     proj = _require_project(db, user, project_id)
     candidates, security_policy, _, _, _ = _generate_project_candidates(
-        db, proj, include_blocked=include_blocked
+        db, proj, include_blocked=include_blocked, user=user
     )
 
     if severity_tier:
@@ -452,7 +458,7 @@ def run_workbench_hunt(
     proj = _require_project(db, user, project_id)
     include_blocked = req.include_blocked if req else True
     candidates, security_policy, scope_engine, _, bus = _generate_project_candidates(
-        db, proj, include_blocked=include_blocked
+        db, proj, include_blocked=include_blocked, user=user
     )
     clusters = IntelligenceCorrelator().correlate(bus)
     cov = _serialize_coverage_matrix(proj.id, bus.extended_coverage_matrix(), scope_engine=scope_engine)
@@ -496,7 +502,7 @@ def list_workbench_hunt_candidates(
 ):
     proj = _require_project(db, user, project_id)
     candidates, security_policy, _, _, _ = _generate_project_candidates(
-        db, proj, include_blocked=True
+        db, proj, include_blocked=True, user=user
     )
 
     if severity and severity.strip().lower() != "all":
@@ -529,7 +535,7 @@ def decide_workbench_hunt_approval(
 ):
     proj = _require_project(db, user, project_id)
     candidates, _, scope_engine, registry, _ = _generate_project_candidates(
-        db, proj, include_blocked=True
+        db, proj, include_blocked=True, user=user
     )
     cand = next((c for c in candidates if c.candidate_id == candidate_id), None)
     if not cand:
@@ -651,23 +657,26 @@ def decide_workbench_hunt_approval(
             execution_status = "skipped"
             execution_note = f"No execution adapter registered for '{plugin.tool_key}'."
         else:
+            job = None
             try:
+                default_preset = getattr(adapter, "default_preset", "safe") or "safe"
                 try:
                     validated = adapter.validate_config(
-                        {"preset": "standard"}, [target], scope_engine, explicit_approval=True
+                        {"preset": default_preset}, [target], scope_engine, explicit_approval=True
                     )
                 except ValueError:
                     validated = adapter.validate_config(
                         {}, [target], scope_engine, explicit_approval=True
                     )
-                argv = adapter.build_argv(validated, [target], f"/tmp/poleaxe_preview/{proj.id}")
+                with tempfile.TemporaryDirectory(prefix="poleaxe_preview_") as preview_dir:
+                    argv = adapter.build_argv(validated, [target], preview_dir)
                 preview_cmd = adapter.format_command_preview(argv)
 
                 job = Job(
                     project_id=proj.id,
                     tool_key=exec_tool_key,
                     tool_version=adapter.adapter_version,
-                    preset=str(validated.get("preset") or "standard"),
+                    preset=str(validated.get("preset") or default_preset),
                     status="Queued",
                     targets_json=[target],
                     config_json=validated,
@@ -700,7 +709,12 @@ def decide_workbench_hunt_approval(
             except ScopeBlockedError:
                 execution_status = "deferred"
                 execution_note = "Target blocked by scope policy."
-            except BrokerUnavailableError:
+            except BrokerUnavailableError as exc:
+                if job is not None:
+                    job.status = "Failed"
+                    job.error_message = str(exc)
+                    job.ended_at = datetime.now(timezone.utc)
+                    db.commit()
                 execution_status = "deferred"
                 execution_note = "Execution broker unavailable."
             except ValueError:
@@ -735,7 +749,7 @@ def bulk_decide_workbench_hunt_approvals(
 ):
     proj = _require_project(db, user, project_id)
     candidates, _, scope_engine, registry, _ = _generate_project_candidates(
-        db, proj, include_blocked=True
+        db, proj, include_blocked=True, user=user
     )
     cand_map = {c.candidate_id: c for c in candidates}
     selected = [cand_map[cid] for cid in dict.fromkeys(req.candidate_ids) if cid in cand_map]
@@ -797,6 +811,7 @@ def bulk_decide_workbench_hunt_approvals(
         raise HTTPException(status_code=400, detail="Project authorization must be confirmed first.")
 
     grouped_targets: Dict[str, List[str]] = {}
+    approvals_by_tool_target: Dict[Tuple[str, str], JobApproval] = {}
     approved_ids: List[str] = []
     skipped: List[Dict[str, str]] = []
 
@@ -821,17 +836,16 @@ def bulk_decide_workbench_hunt_approvals(
             JobApproval.targets_hash == cand_hash,
         ).delete(synchronize_session=False)
 
-        db.add(
-            JobApproval(
-                project_id=proj.id,
-                user_id=user.id,
-                tool_key=f"cap:{cand.capability}",
-                targets_hash=_targets_digest([target]),
-                justification=(req.notes or "Bulk reviewed via POLEAXE Hunt Workbench").strip(),
-                approved_at=now,
-                expires_at=now + timedelta(minutes=15),
-            )
+        appr_obj = JobApproval(
+            project_id=proj.id,
+            user_id=user.id,
+            tool_key=f"cap:{cand.capability}",
+            targets_hash=_targets_digest([target]),
+            justification=(req.notes or "Bulk reviewed via POLEAXE Hunt Workbench").strip(),
+            approved_at=now,
+            expires_at=now + timedelta(minutes=15),
         )
+        db.add(appr_obj)
         approved_ids.append(cand.candidate_id)
 
         if req.auto_execute:
@@ -840,6 +854,7 @@ def bulk_decide_workbench_hunt_approvals(
                 grouped_targets.setdefault(exec_tool_key, [])
                 if target not in grouped_targets[exec_tool_key]:
                     grouped_targets[exec_tool_key].append(target)
+                approvals_by_tool_target[(exec_tool_key, target)] = appr_obj
 
     db.commit()
 
@@ -849,28 +864,34 @@ def bulk_decide_workbench_hunt_approvals(
             _, adapter = _resolve_execution_adapter(exec_tool_key)
             if not adapter:
                 continue
+            if exec_tool_key in SINGLE_TARGET_TOOLS and len(raw_targets) > 10:
+                for overflow_t in raw_targets[10:]:
+                    skipped.append({"candidate_id": f"{exec_tool_key}:{overflow_t}", "reason": "Exceeded per-batch cap (max 10 single-target jobs per bulk execute)."})
             target_groups = (
                 [[t] for t in raw_targets[:10]]
                 if exec_tool_key in SINGLE_TARGET_TOOLS
                 else [raw_targets]
             )
+            default_preset = getattr(adapter, "default_preset", "safe") or "safe"
             for t_group in target_groups:
+                job = None
                 try:
                     try:
                         validated = adapter.validate_config(
-                            {"preset": "standard"}, t_group, scope_engine, explicit_approval=True
+                            {"preset": default_preset}, t_group, scope_engine, explicit_approval=True
                         )
                     except ValueError:
                         validated = adapter.validate_config(
                             {}, t_group, scope_engine, explicit_approval=True
                         )
-                    argv = adapter.build_argv(validated, t_group, f"/tmp/poleaxe_preview/{proj.id}")
+                    with tempfile.TemporaryDirectory(prefix="poleaxe_preview_") as preview_dir:
+                        argv = adapter.build_argv(validated, t_group, preview_dir)
                     preview_cmd = adapter.format_command_preview(argv)
                     job = Job(
                         project_id=proj.id,
                         tool_key=exec_tool_key,
                         tool_version=adapter.adapter_version,
-                        preset=str(validated.get("preset") or "standard"),
+                        preset=str(validated.get("preset") or default_preset),
                         status="Queued",
                         targets_json=t_group,
                         config_json=validated,
@@ -882,13 +903,22 @@ def bulk_decide_workbench_hunt_approvals(
                         proj.status = "Active"
                     db.commit()
                     db.refresh(job)
+                    for tgt in t_group:
+                        appr_ref = approvals_by_tool_target.get((exec_tool_key, tgt))
+                        if appr_ref is not None:
+                            appr_ref.consumed_job_id = job.id
                     task_id = dispatch_job(job.id)
                     job.celery_task_id = task_id
                     db.commit()
                     dispatched_jobs.append({"job_id": job.id, "tool_key": exec_tool_key, "target_count": len(t_group)})
                 except ScopeBlockedError:
                     skipped.append({"candidate_id": exec_tool_key, "reason": "Target blocked by scope policy."})
-                except BrokerUnavailableError:
+                except BrokerUnavailableError as exc:
+                    if job is not None:
+                        job.status = "Failed"
+                        job.error_message = str(exc)
+                        job.ended_at = datetime.now(timezone.utc)
+                        db.commit()
                     skipped.append({"candidate_id": exec_tool_key, "reason": "Execution broker unavailable."})
                 except ValueError:
                     skipped.append({"candidate_id": exec_tool_key, "reason": "Invalid execution parameters."})

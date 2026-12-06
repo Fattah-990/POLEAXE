@@ -368,9 +368,15 @@ class UniversalDataBus:
             if rc:
                 self.endpoint_risk_classes.setdefault(endpoint_key, set()).add(rc)
 
-            parts = endpoint_key.split(":", 4)
-            if len(parts) >= 2 and parts[0] == "endpoint":
-                host = parts[1].lower().rstrip(".")
+            ep_obj = self.endpoints.get(endpoint_key)
+            host = ""
+            if ep_obj is not None:
+                host = ep_obj.host.lower().rstrip(".")
+            else:
+                parts = endpoint_key.split(":", 4)
+                if len(parts) >= 2 and parts[0] == "endpoint":
+                    host = parts[1].lower().rstrip(".")
+            if host:
                 if capability:
                     self.capability_runs_by_asset.setdefault(host, set()).add(capability)
                 if rc:

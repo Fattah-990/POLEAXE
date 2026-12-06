@@ -10,10 +10,29 @@ import threading
 import time
 import uuid
 from typing import Any, Callable
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from apps.api.app.internal_callback.identity import WorkerHMACVerifier
+
+try:
+    from packages.tool_adapters.base import redact_sensitive
+except ImportError:
+    def redact_sensitive(text: str, *_args, **_kwargs) -> str:
+        return text
+
+
+def _build_job_proxy_url(proxy_url: str, job_id: str) -> str:
+    if not proxy_url:
+        return ""
+    parts = urlsplit(proxy_url)
+    if not parts.hostname or parts.username:
+        return proxy_url
+    host_disp = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    port_part = f":{parts.port}" if parts.port else ""
+    netloc = f"{job_id}:poleaxe@{host_disp}{port_part}"
+    return urlunsplit((parts.scheme or "http", netloc, parts.path, parts.query, parts.fragment))
 
 ExecutorFn = Callable[[dict[str, Any], Callable[[str], None], threading.Event], tuple[str, bytes | None]]
 
@@ -24,8 +43,10 @@ def run_subprocess_isolated(
     on_line: Callable[[str], None],
     cancel_event: threading.Event,
     cwd: str = "/tmp",
+    timeout_seconds: float = 300.0,
+    max_output_bytes: int = 10 * 1024 * 1024,
 ) -> tuple[str, bytes]:
-    """Menjalankan binary tool dalam POSIX session/process group terpisah agar bisa dibunuh instan."""
+    """Menjalankan binary tool dalam POSIX session/process group terpisah dengan timeout, output cap, & redaksi."""
     clean_env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": "/tmp",
@@ -40,15 +61,25 @@ def run_subprocess_isolated(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1,
         start_new_session=True,
     )
     pgid = proc.pid
     output_lines: list[str] = []
+    output_bytes = 0
+    truncated = False
+    timed_out = threading.Event()
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
 
     def _watchdog() -> None:
         while proc.poll() is None:
             if cancel_event.wait(timeout=0.05):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, signal.SIGKILL)
+                break
+            if time.monotonic() >= deadline:
+                timed_out.set()
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(pgid, signal.SIGKILL)
                 break
@@ -58,17 +89,31 @@ def run_subprocess_isolated(
 
     assert proc.stdout is not None
     for line in proc.stdout:
-        clean = line.rstrip("\r\n")
-        output_lines.append(clean)
+        clean = redact_sensitive(line.rstrip("\r\n"))
+        if not truncated:
+            line_size = len(clean.encode("utf-8", errors="replace")) + 1
+            if output_bytes + line_size <= max_output_bytes:
+                output_lines.append(clean)
+                output_bytes += line_size
+            else:
+                truncated = True
+                output_lines.append("[... worker output truncated at safety limit ...]")
         on_line(clean)
-        if cancel_event.is_set():
+        if cancel_event.is_set() or timed_out.is_set():
             break
 
-    proc.wait(timeout=5.0)
-    if cancel_event.is_set():
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5.0)
+    if cancel_event.is_set() or timed_out.is_set():
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(pgid, signal.SIGKILL)
-    status = "cancelled" if cancel_event.is_set() else ("succeeded" if proc.returncode == 0 else "failed")
+    if timed_out.is_set():
+        on_line(f"Process exceeded timeout of {int(timeout_seconds)}s and was terminated.")
+        status = "failed"
+    elif cancel_event.is_set():
+        status = "cancelled"
+    else:
+        status = "succeeded" if proc.returncode == 0 else "failed"
     return status, ("\n".join(output_lines) + "\n").encode("utf-8")
 
 
@@ -191,8 +236,12 @@ class WorkerPullRunner:
         hb_thread = threading.Thread(target=heartbeat_loop, daemon=True)
         hb_thread.start()
 
+        exec_payload = dict(payload)
+        exec_payload.setdefault("_job_id", job_id)
+        exec_payload.setdefault("_egress_proxy_url", _build_job_proxy_url(self.egress_proxy_url, job_id))
+
         try:
-            terminal_status, artifact_bytes = executor(payload, on_line, cancel_event)
+            terminal_status, artifact_bytes = executor(exec_payload, on_line, cancel_event)
         except Exception as exc:
             on_line(f"Worker execution error: {exc}")
             terminal_status, artifact_bytes = "failed", None

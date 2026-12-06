@@ -3,7 +3,7 @@ name: Bug report
 about: Create a report to help us improve
 title: "[BUG]"
 labels: bug
-assignees: ''
+assignees: Fattah-990
 type: Bug
 
 ---
@@ -39,3 +39,4 @@ Paste relevant output from `poleaxe status` and `poleaxe logs <service>`:
 
 ```text
 # paste sanitized output here
+```

@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import re
+import tempfile
 import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -14,10 +15,10 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Cookie, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
-from sqlalchemy import desc
+from sqlalchemy import desc, func, text
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core.config import KNOWN_WEAK_PASSWORDS, settings
 from app.core.database import SessionLocal, get_db
 from app.core.rate_limit import auth_rate_limiter
 from app.core.security import (
@@ -25,6 +26,8 @@ from app.core.security import (
     build_totp_uri,
     create_access_token,
     decode_access_token,
+    decrypt_totp_secret,
+    encrypt_totp_secret,
     generate_totp_secret,
     get_current_user,
     hash_password,
@@ -67,6 +70,7 @@ from app.schemas.schemas import (
     ScopeHackerOneImportRequest,
     ScopeValidateRequest,
     ValidationReplayRequest,
+    DifferentialAuthReplayRequest,
 )
 from app.scope.importer import ScopeImporter, _expand_domain_pattern
 from app.services.audit import record_audit, verify_audit_chain
@@ -80,7 +84,7 @@ from app.services.repositories import (
     sync_repository,
 )
 from app.services.storage import storage_service
-from app.services.validation_lab import execute_controlled_replay
+from app.services.validation_lab import execute_controlled_replay, execute_differential_auth_replay
 from app.workers.tasks import BrokerUnavailableError, build_scope_engine_for_project, dispatch_job
 from packages.scope_engine.engine import ScopeBlockedError, validate_scope_rule_syntax
 from packages.tool_adapters.base import redact_sensitive
@@ -208,6 +212,14 @@ def register(req: RegisterRequest, request: Request, response: Response, db: Ses
             headers={"Retry-After": str(retry_after)},
         )
 
+    pw_norm = req.password.strip().lower()
+    if pw_norm in KNOWN_WEAK_PASSWORDS or "replace_with" in pw_norm:
+        raise HTTPException(status_code=400, detail="Password is too weak or uses a known placeholder.")
+
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": 7461829302})
+
     if not _registration_open(db):
         record_audit(db, actor=req.email.strip().lower(), action="auth.register_disabled", result="blocked", meta={"ip": client_ip})
         raise HTTPException(
@@ -224,7 +236,7 @@ def register(req: RegisterRequest, request: Request, response: Response, db: Ses
     db.refresh(user)
     _get_user_workspace(db, user)
 
-    token = create_access_token(user.id, user.email)
+    token = create_access_token(user.id, user.email, token_version=user.token_version)
     response.set_cookie(
         "poleaxe_session",
         token,
@@ -269,13 +281,20 @@ def login(req: LoginRequest, request: Request, response: Response, db: Session =
     if user.mfa_enabled and user.totp_secret:
         if not req.totp_code:
             raise HTTPException(status_code=401, detail="MFA_REQUIRED")
-        if not verify_totp_code(user.totp_secret, req.totp_code):
+        try:
+            plain_totp = decrypt_totp_secret(user.totp_secret, user.id)
+        except Exception:
+            raise HTTPException(status_code=500, detail="Failed to read MFA configuration.")
+        if not verify_totp_code(plain_totp, req.totp_code, user_id=user.id, enforce_replay=True):
             record_audit(db, actor=email, action="auth.mfa_failed", owner_id=user.id, result="failed", meta={"ip": client_ip})
-            raise HTTPException(status_code=401, detail="Invalid MFA verification code.")
+            raise HTTPException(status_code=401, detail="Invalid or already-used MFA verification code.")
+        if not user.totp_secret.startswith("enc:v1:"):
+            user.totp_secret = encrypt_totp_secret(plain_totp, user.id)
+            db.commit()
 
     auth_rate_limiter.reset(ip_key)
     auth_rate_limiter.reset(acct_key)
-    token = create_access_token(user.id, user.email)
+    token = create_access_token(user.id, user.email, token_version=user.token_version)
     response.set_cookie(
         "poleaxe_session",
         token,
@@ -317,7 +336,7 @@ def mfa_setup(user: User = Depends(get_current_user), db: Session = Depends(get_
     if user.mfa_enabled:
         raise HTTPException(status_code=400, detail="MFA is already enabled. Disable it first to rotate secret.")
     secret = generate_totp_secret()
-    user.totp_secret = secret
+    user.totp_secret = encrypt_totp_secret(secret, user.id)
     db.commit()
     uri = build_totp_uri(secret, user.email)
     record_audit(db, actor=user.email, action="auth.mfa_setup_initiated", owner_id=user.id, target_ref=user.id)
@@ -325,10 +344,14 @@ def mfa_setup(user: User = Depends(get_current_user), db: Session = Depends(get_
 
 
 @router.post("/auth/mfa/enable")
-def mfa_enable(req: MfaVerifyRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def mfa_enable(req: MfaVerifyRequest, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    allowed, retry_after = auth_rate_limiter.check(key=f"mfa:enable:{user.id}", max_attempts=5, window_seconds=60)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"Too many MFA attempts. Try again in {retry_after}s.", headers={"Retry-After": str(retry_after)})
     if not user.totp_secret:
         raise HTTPException(status_code=400, detail="Run MFA setup first.")
-    if not verify_totp_code(user.totp_secret, req.code):
+    plain_totp = decrypt_totp_secret(user.totp_secret, user.id)
+    if not verify_totp_code(plain_totp, req.code, user_id=user.id, enforce_replay=True):
         raise HTTPException(status_code=400, detail="Invalid 6-digit TOTP verification code.")
     user.mfa_enabled = True
     db.commit()
@@ -337,16 +360,36 @@ def mfa_enable(req: MfaVerifyRequest, user: User = Depends(get_current_user), db
 
 
 @router.post("/auth/mfa/disable")
-def mfa_disable(req: MfaDisableRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def mfa_disable(
+    req: MfaDisableRequest,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    allowed, retry_after = auth_rate_limiter.check(key=f"mfa:disable:{user.id}", max_attempts=5, window_seconds=60)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"Too many MFA attempts. Try again in {retry_after}s.", headers={"Retry-After": str(retry_after)})
     if not user.mfa_enabled:
         raise HTTPException(status_code=400, detail="MFA is not currently enabled.")
     if not verify_password(req.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid password.")
-    if not user.totp_secret or not verify_totp_code(user.totp_secret, req.code):
+    plain_totp = decrypt_totp_secret(user.totp_secret, user.id) if user.totp_secret else ""
+    if not plain_totp or not verify_totp_code(plain_totp, req.code, user_id=user.id, enforce_replay=True):
         raise HTTPException(status_code=401, detail="Invalid 6-digit TOTP verification code.")
     user.mfa_enabled = False
     user.totp_secret = None
+    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
     db.commit()
+    fresh_token = create_access_token(user.id, user.email, token_version=user.token_version)
+    response.set_cookie(
+        "poleaxe_session",
+        fresh_token,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite=settings.COOKIE_SAMESITE,
+        path="/",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
     record_audit(db, actor=user.email, action="auth.mfa_disabled", owner_id=user.id, target_ref=user.id)
     return {"mfa_enabled": False}
 
@@ -354,15 +397,33 @@ def mfa_disable(req: MfaDisableRequest, user: User = Depends(get_current_user), 
 @router.post("/auth/change-password")
 def change_password(
     req: ChangePasswordRequest,
+    response: Response,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    allowed, retry_after = auth_rate_limiter.check(key=f"pw:change:{user.id}", max_attempts=5, window_seconds=60)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"Too many password change attempts. Try again in {retry_after}s.", headers={"Retry-After": str(retry_after)})
     if not verify_password(req.current_password, user.password_hash):
         raise HTTPException(status_code=401, detail="Current password is incorrect.")
     if req.current_password == req.new_password:
         raise HTTPException(status_code=400, detail="New password must differ from current password.")
+    pw_norm = req.new_password.strip().lower()
+    if pw_norm in KNOWN_WEAK_PASSWORDS or "replace_with" in pw_norm:
+        raise HTTPException(status_code=400, detail="New password is too weak or uses a known placeholder.")
     user.password_hash = hash_password(req.new_password)
+    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
     db.commit()
+    fresh_token = create_access_token(user.id, user.email, token_version=user.token_version)
+    response.set_cookie(
+        "poleaxe_session",
+        fresh_token,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite=settings.COOKIE_SAMESITE,
+        path="/",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
     record_audit(db, actor=user.email, action="auth.password_changed", owner_id=user.id, target_ref=user.id)
     return {"status": "password_updated"}
 
@@ -378,10 +439,53 @@ def dashboard_overview(user: User = Depends(get_current_user), db: Session = Dep
     for p in projects:
         proj_by_status[p.status] = proj_by_status.get(p.status, 0) + 1
 
-    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id.in_(project_ids)).all() if project_ids else []
-    assets = db.query(Asset).filter(Asset.project_id.in_(project_ids)).all() if project_ids else []
+    scope_inc = 0
+    scope_exc = 0
+    assets_total = 0
+    assets_in_scope = 0
+    sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+    status_counts = {"New": 0, "Needs Review": 0, "Confirmed": 0, "False Positive": 0, "Fixed": 0}
+
+    if project_ids:
+        for is_inc, cnt in (
+            db.query(ScopeEntry.is_inclusion, func.count(ScopeEntry.id))
+            .filter(ScopeEntry.project_id.in_(project_ids))
+            .group_by(ScopeEntry.is_inclusion)
+            .all()
+        ):
+            if is_inc:
+                scope_inc = int(cnt)
+            else:
+                scope_exc = int(cnt)
+
+        for st, cnt in (
+            db.query(Asset.scope_status, func.count(Asset.id))
+            .filter(Asset.project_id.in_(project_ids))
+            .group_by(Asset.scope_status)
+            .all()
+        ):
+            assets_total += int(cnt)
+            if st == "in_scope":
+                assets_in_scope = int(cnt)
+
+        for sev, cnt in (
+            db.query(Finding.severity, func.count(Finding.id))
+            .filter(Finding.project_id.in_(project_ids))
+            .group_by(Finding.severity)
+            .all()
+        ):
+            k = (sev or "info").lower()
+            sev_counts[k] = sev_counts.get(k, 0) + int(cnt)
+
+        for fst, cnt in (
+            db.query(Finding.status, func.count(Finding.id))
+            .filter(Finding.project_id.in_(project_ids))
+            .group_by(Finding.status)
+            .all()
+        ):
+            status_counts[fst] = status_counts.get(fst, 0) + int(cnt)
+
     jobs = db.query(Job).filter(Job.project_id.in_(project_ids)).order_by(desc(Job.created_at)).limit(50).all() if project_ids else []
-    findings = db.query(Finding).filter(Finding.project_id.in_(project_ids)).all() if project_ids else []
     recent_audit = db.query(AuditEvent).filter(
         (AuditEvent.owner_id == user.id) | (AuditEvent.project_id.in_(project_ids) if project_ids else False)
     ).order_by(desc(AuditEvent.timestamp)).limit(15).all()
@@ -390,12 +494,6 @@ def dashboard_overview(user: User = Depends(get_current_user), db: Session = Dep
     for j in jobs:
         job_counts[j.status] = job_counts.get(j.status, 0) + 1
 
-    sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-    status_counts = {"New": 0, "Needs Review": 0, "Confirmed": 0, "False Positive": 0, "Fixed": 0}
-    for f in findings:
-        sev_counts[f.severity.lower()] = sev_counts.get(f.severity.lower(), 0) + 1
-        status_counts[f.status] = status_counts.get(f.status, 0) + 1
-
     registry = get_tool_registry().list_all()
     available_tools = sum(1 for t in registry if t["binary_available"])
 
@@ -403,10 +501,10 @@ def dashboard_overview(user: User = Depends(get_current_user), db: Session = Dep
         "projects_total": len(projects),
         "projects_by_status": proj_by_status,
         "scope_health": {
-            "inclusions": sum(1 for s in scopes if s.is_inclusion),
-            "exclusions": sum(1 for s in scopes if not s.is_inclusion),
-            "assets_in_scope": sum(1 for a in assets if a.scope_status == "in_scope"),
-            "assets_total": len(assets),
+            "inclusions": scope_inc,
+            "exclusions": scope_exc,
+            "assets_in_scope": assets_in_scope,
+            "assets_total": assets_total,
         },
         "jobs_summary": job_counts,
         "active_jobs": [
@@ -509,8 +607,22 @@ def update_project(project_id: str, req: ProjectUpdate, user: User = Depends(get
 def delete_project(project_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     proj = _require_project(db, user, project_id)
     name = proj.name
+    storage_keys = [
+        r[0]
+        for r in db.query(Evidence.storage_key).filter(Evidence.project_id == proj.id).all()
+        if r and r[0]
+    ] + [
+        r[0]
+        for r in db.query(Report.storage_key).filter(Report.project_id == proj.id).all()
+        if r and r[0]
+    ]
     db.delete(proj)
     db.commit()
+    for skey in storage_keys:
+        try:
+            storage_service.delete(skey)
+        except Exception:
+            pass
     record_audit(db, actor=user.email, action="project.delete", owner_id=user.id, project_id=project_id, target_ref=name)
     return {"deleted": True, "project_id": project_id}
 
@@ -780,10 +892,14 @@ def list_assets(
         q = q.filter(Asset.scope_status == scope_status.strip().lower())
     if asset_type:
         q = q.filter(Asset.asset_type == asset_type.strip().lower())
-    assets = q.order_by(desc(Asset.last_seen)).all()
+    if has_params:
+        q = q.filter(Asset.canonical_value.contains("?"))
+    q = q.order_by(desc(Asset.last_seen))
+    if limit and not live_only and not has_params:
+        q = q.limit(limit)
 
     filtered = []
-    for a in assets:
+    for a in q.yield_per(500):
         meta = a.meta if isinstance(a.meta, dict) else {}
         val = a.canonical_value or ""
         if live_only:
@@ -814,22 +930,34 @@ def list_assets(
 
 # ========================== ENCRYPTED AUTH VAULT PROFILES ==========================
 def _vault_key() -> bytes:
-    return hashlib.sha256(f"poleaxe-auth-vault-v1:{settings.SECRET_KEY}".encode("utf-8")).digest()
+    seed = settings.POLEAXE_VAULT_KEY or settings.SECRET_KEY
+    return hashlib.sha256(f"poleaxe-auth-vault-v1:{seed}".encode("utf-8")).digest()
 
 
-def _decrypt_auth_profile(profile: AuthProfile) -> dict:
-    if profile.expires_at is not None:
-        exp = profile.expires_at if profile.expires_at.tzinfo else profile.expires_at.replace(tzinfo=timezone.utc)
-        if exp < datetime.now(timezone.utc):
-            raise HTTPException(status_code=403, detail="Auth profile has expired. Create a fresh session profile.")
-    nonce = base64.b64decode(profile.nonce_b64)
-    ct = base64.b64decode(profile.ciphertext_b64)
-    aad = f"{profile.project_id}:{profile.id}".encode("utf-8")
+def _decrypt_auth_profile(prof: AuthProfile, db: Optional[Session] = None) -> Dict[str, str]:
+    from app.vault.auth_vault import _aead_encrypt, decrypt_auth_profile_record
+
+    primary_seed = settings.POLEAXE_VAULT_KEY or settings.SECRET_KEY
     try:
-        raw = _aead_decrypt(_vault_key(), nonce, ct, aad)
-        return json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to decrypt auth profile: {exc}") from exc
+        return decrypt_auth_profile_record(prof, primary_seed)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Auth profile has expired. Create a fresh session profile.")
+    except Exception:
+        if settings.POLEAXE_VAULT_KEY and settings.POLEAXE_VAULT_KEY != settings.SECRET_KEY:
+            try:
+                hdrs = decrypt_auth_profile_record(prof, settings.SECRET_KEY)
+                # Transparently re-encrypt with POLEAXE_VAULT_KEY so Worker can decrypt without JWT SECRET_KEY
+                if db is not None:
+                    nonce = os.urandom(12)
+                    aad = f"{prof.project_id}:{prof.id}".encode("utf-8")
+                    ct = _aead_encrypt(_vault_key(), nonce, json.dumps(hdrs).encode("utf-8"), aad)
+                    prof.nonce_b64 = base64.b64encode(nonce).decode("ascii")
+                    prof.ciphertext_b64 = base64.b64encode(ct).decode("ascii")
+                    db.commit()
+                return hdrs
+            except Exception:
+                pass
+        raise HTTPException(status_code=500, detail="Failed to decrypt AuthVault profile.")
 
 
 @router.get("/projects/{project_id}/auth-profiles")
@@ -931,6 +1059,17 @@ def _needs_server_approval(adapter, config: dict) -> bool:
         return True
     if adapter.tool_key == "amass" and config.get("passive") is False:
         return True
+    if adapter.tool_key == "nuclei":
+        if bool(config.get("enable_oob", False)):
+            return True
+        from packages.tool_adapters.scanning.nuclei import APPROVAL_REQUIRED_TAGS
+        raw_tags = config.get("tags") or []
+        if isinstance(raw_tags, str):
+            tags = {t.strip().lower() for t in raw_tags.split(",") if t.strip()}
+        else:
+            tags = {str(t).strip().lower() for t in raw_tags if str(t).strip()}
+        if tags.intersection(APPROVAL_REQUIRED_TAGS):
+            return True
     return False
 
 
@@ -1055,6 +1194,13 @@ def preview_job(project_id: str, req: JobPreviewRequest, user: User = Depends(ge
 
     cfg = dict(req.config)
     cfg["preset"] = req.preset
+    auth_profile_id = (req.auth_profile_id or "").strip() or None
+    if auth_profile_id:
+        prof = db.query(AuthProfile).filter(AuthProfile.id == auth_profile_id, AuthProfile.project_id == proj.id).first()
+        if not prof:
+            raise HTTPException(status_code=404, detail="Specified auth_profile_id not found in this project.")
+        _decrypt_auth_profile(prof, db=db)
+
     server_approved = False
     if _needs_server_approval(adapter, cfg):
         _verify_server_approval(db, user, proj, req.tool_key, req.targets, req.approval_id)
@@ -1062,15 +1208,19 @@ def preview_job(project_id: str, req: JobPreviewRequest, user: User = Depends(ge
 
     try:
         validated = adapter.validate_config(cfg, req.targets, engine, explicit_approval=server_approved)
-        argv = adapter.build_argv(validated, req.targets, f"/tmp/poleaxe_preview/{proj.id}")
+        with tempfile.TemporaryDirectory(prefix="poleaxe_preview_") as preview_dir:
+            argv = adapter.build_argv(validated, req.targets, preview_dir)
         preview_cmd = adapter.format_command_preview(argv)
     except (ScopeBlockedError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    if auth_profile_id:
+        validated["auth_profile_id"] = auth_profile_id
+
     return {
         "valid": True,
         "tool_key": req.tool_key,
-        "validated_config": validated,
+        "validated_config": _redact_job_config(validated),
         "command_preview": preview_cmd,
         "argv_count": len(argv),
         "binary_available": adapter.check_binary() is not None,
@@ -1102,6 +1252,13 @@ def create_job(project_id: str, req: JobCreateRequest, user: User = Depends(get_
 
     cfg = dict(req.config)
     cfg["preset"] = req.preset
+    auth_profile_id = (req.auth_profile_id or "").strip() or None
+    if auth_profile_id:
+        prof = db.query(AuthProfile).filter(AuthProfile.id == auth_profile_id, AuthProfile.project_id == proj.id).first()
+        if not prof:
+            raise HTTPException(status_code=404, detail="Specified auth_profile_id not found in this project.")
+        _decrypt_auth_profile(prof, db=db)
+
     approval_rec: Optional[JobApproval] = None
     server_approved = False
     if _needs_server_approval(adapter, cfg):
@@ -1111,13 +1268,17 @@ def create_job(project_id: str, req: JobCreateRequest, user: User = Depends(get_
     engine = build_scope_engine_for_project(proj, scopes, resolve_dns=False)
     try:
         validated = adapter.validate_config(cfg, req.targets, engine, explicit_approval=server_approved)
-        argv = adapter.build_argv(validated, req.targets, f"/tmp/poleaxe_preview/{proj.id}")
+        with tempfile.TemporaryDirectory(prefix="poleaxe_preview_") as preview_dir:
+            argv = adapter.build_argv(validated, req.targets, preview_dir)
         preview_cmd = adapter.format_command_preview(argv)
     except ScopeBlockedError as exc:
         record_audit(db, actor=user.email, action="job.scope_denied", owner_id=user.id, project_id=proj.id, result="blocked", meta={"reason": str(exc)})
         raise HTTPException(status_code=403, detail=f"Scope Engine Blocked: {exc}")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+    if auth_profile_id:
+        validated["auth_profile_id"] = auth_profile_id
 
     job = Job(
         project_id=proj.id,
@@ -1131,14 +1292,25 @@ def create_job(project_id: str, req: JobCreateRequest, user: User = Depends(get_
         explicit_approval=server_approved,
     )
     db.add(job)
+    db.flush()
+
+    if approval_rec is not None:
+        updated_rows = (
+            db.query(JobApproval)
+            .filter(
+                JobApproval.id == approval_rec.id,
+                JobApproval.consumed_job_id.is_(None),
+            )
+            .update({"consumed_job_id": job.id}, synchronize_session=False)
+        )
+        if updated_rows != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Approval record has already been consumed by another job.")
+
     if proj.status in ("Draft", "Ready"):
         proj.status = "Active"
     db.commit()
     db.refresh(job)
-
-    if approval_rec is not None:
-        approval_rec.consumed_job_id = job.id
-        db.commit()
 
     try:
         task_id = dispatch_job(job.id)
@@ -1213,36 +1385,82 @@ def get_job_events(job_id: str, after_seq: int = 0, user: User = Depends(get_cur
 
 
 @router.get("/jobs/{job_id}/stream")
-async def stream_job_events(job_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def stream_job_events(
+    job_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     job = db.query(Job).filter(Job.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
     _require_project(db, user, job.project_id)
 
+    def _poll_events(jid: str, after_seq: int):
+        s = SessionLocal()
+        try:
+            evs = (
+                s.query(JobEvent)
+                .filter(JobEvent.job_id == jid, JobEvent.seq > after_seq)
+                .order_by(JobEvent.seq)
+                .limit(200)
+                .all()
+            )
+            payloads = [
+                {
+                    "seq": ev.seq,
+                    "event_type": ev.event_type,
+                    "payload": ev.payload,
+                    "created_at": ev.created_at.isoformat(),
+                }
+                for ev in evs
+            ]
+            cur = s.query(Job.status).filter(Job.id == jid).first()
+            return payloads, (cur[0] if cur else None)
+        finally:
+            s.close()
+
     async def event_gen():
         last_seq = 0
-        for _ in range(600):
-            s = SessionLocal()
-            try:
-                evs = (
-                    s.query(JobEvent)
-                    .filter(JobEvent.job_id == job_id, JobEvent.seq > last_seq)
-                    .order_by(JobEvent.seq)
-                    .all()
-                )
-                for ev in evs:
-                    last_seq = ev.seq
-                    data = json.dumps({"seq": ev.seq, "event_type": ev.event_type, "payload": ev.payload, "created_at": ev.created_at.isoformat()})
-                    yield f"data: {data}\n\n"
-                cur = s.query(Job.status).filter(Job.id == job_id).first()
-                if cur and cur[0] in ("Completed", "Failed", "Cancelled", "Timed Out", "Blocked"):
-                    yield f"event: done\ndata: {json.dumps({'status': cur[0]})}\n\n"
-                    break
-            finally:
-                s.close()
+        idle_ticks = 0
+        max_ticks = 14400  # up to 2 hours at 0.5s polling interval
+        for _ in range(max_ticks):
+            if await request.is_disconnected():
+                break
+            payloads, status_val = await asyncio.to_thread(_poll_events, job_id, last_seq)
+            if payloads:
+                idle_ticks = 0
+                for item in payloads:
+                    last_seq = item["seq"]
+                    yield f"data: {json.dumps(item)}\n\n"
+            else:
+                idle_ticks += 1
+                if idle_ticks % 30 == 0:
+                    yield ": keep-alive\n\n"
+
+            if status_val in ("Completed", "Failed", "Cancelled", "Timed Out", "Blocked") and not payloads:
+                yield f"event: done\ndata: {json.dumps({'status': status_val})}\n\n"
+                break
             await asyncio.sleep(0.5)
 
-    return StreamingResponse(event_gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _redact_job_config(cfg: dict) -> dict:
+    if not isinstance(cfg, dict):
+        return {}
+    safe = dict(cfg)
+    if "custom_headers" in safe and isinstance(safe["custom_headers"], list):
+        safe["custom_headers"] = [redact_sensitive(str(h)) for h in safe["custom_headers"]]
+    return safe
 
 
 def _serialize_job(j: Job) -> dict:
@@ -1254,7 +1472,7 @@ def _serialize_job(j: Job) -> dict:
         "preset": j.preset,
         "status": j.status,
         "targets": j.targets_json,
-        "config": j.config_json,
+        "config": _redact_job_config(j.config_json or {}),
         "command_preview": j.command_preview,
         "progress": j.progress,
         "error_message": j.error_message,
@@ -1369,7 +1587,7 @@ def validation_replay(req: ValidationReplayRequest, user: User = Depends(get_cur
         prof = db.query(AuthProfile).filter(AuthProfile.id == req.auth_profile_id, AuthProfile.project_id == proj.id).first()
         if not prof:
             raise HTTPException(status_code=404, detail="Specified auth_profile_id not found in this project.")
-        vault_hdrs = _decrypt_auth_profile(prof)
+        vault_hdrs = _decrypt_auth_profile(prof, db=db)
         merged_headers.update(vault_hdrs)
         vault_secret_values.extend(v for v in vault_hdrs.values() if isinstance(v, str) and len(v) >= 4)
     merged_headers.update(req.headers or {})
@@ -1385,10 +1603,8 @@ def validation_replay(req: ValidationReplayRequest, user: User = Depends(get_cur
             headers=merged_headers,
             body=req.body,
             timeout_seconds=req.timeout_seconds,
+            extra_secrets=vault_secret_values,
         )
-        for sec in sorted(vault_secret_values, key=len, reverse=True):
-            res["sanitized_request"] = res["sanitized_request"].replace(sec, "[REDACTED_VAULT]")
-            res["sanitized_response"] = res["sanitized_response"].replace(sec, "[REDACTED_VAULT]")
     except ScopeBlockedError as exc:
         record_audit(db, actor=user.email, action="validation.replay_blocked", owner_id=user.id, project_id=proj.id, result="blocked", meta={"url": req.url, "reason": str(exc)})
         raise HTTPException(status_code=403, detail=f"Scope Engine Blocked: {exc}")
@@ -1420,6 +1636,129 @@ def validation_replay(req: ValidationReplayRequest, user: User = Depends(get_cur
         saved_ev = {"id": ev.id, "sha256": ev.sha256}
 
     record_audit(db, actor=user.email, action="validation.replay", owner_id=user.id, project_id=proj.id, target_ref=req.url)
+    res["saved_evidence"] = saved_ev
+    return res
+
+
+@router.post("/validation/diff-replay")
+def validation_diff_replay(
+    req: DifferentialAuthReplayRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, req.project_id)
+    if proj.is_archived or proj.status not in EXECUTABLE_PROJECT_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Differential replay blocked on project with status '{proj.status}'.")
+    if not proj.authorization_confirmed:
+        raise HTTPException(status_code=400, detail="Project authorization must be confirmed.")
+    if req.finding_id:
+        _require_finding_in_project(db, proj.id, req.finding_id)
+
+    primary_prof = (
+        db.query(AuthProfile)
+        .filter(AuthProfile.id == req.primary_auth_profile_id, AuthProfile.project_id == proj.id)
+        .first()
+    )
+    if not primary_prof:
+        raise HTTPException(status_code=404, detail="primary_auth_profile_id not found in this project.")
+    primary_hdrs = _decrypt_auth_profile(primary_prof, db=db)
+
+    secondary_hdrs = None
+    if req.secondary_auth_profile_id:
+        sec_prof = (
+            db.query(AuthProfile)
+            .filter(AuthProfile.id == req.secondary_auth_profile_id, AuthProfile.project_id == proj.id)
+            .first()
+        )
+        if not sec_prof:
+            raise HTTPException(status_code=404, detail="secondary_auth_profile_id not found in this project.")
+        secondary_hdrs = _decrypt_auth_profile(sec_prof, db=db)
+
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    engine = build_scope_engine_for_project(proj, scopes, resolve_dns=settings.SCOPE_RESOLVE_DNS)
+
+    try:
+        res = execute_differential_auth_replay(
+            scope_engine=engine,
+            method=req.method,
+            url=req.url,
+            primary_headers=primary_hdrs,
+            secondary_headers=secondary_hdrs,
+            base_headers=req.headers,
+            include_unauthenticated=req.include_unauthenticated,
+            body=req.body,
+            timeout_seconds=req.timeout_seconds,
+            confirm_state_changing=req.confirm_state_changing,
+        )
+    except ScopeBlockedError as exc:
+        record_audit(
+            db,
+            actor=user.email,
+            action="validation.diff_replay_blocked",
+            owner_id=user.id,
+            project_id=proj.id,
+            result="blocked",
+            meta={"url": req.url, "reason": str(exc)},
+        )
+        raise HTTPException(status_code=403, detail=f"Scope Engine Blocked: {exc}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Differential replay failed: {exc}")
+
+    saved_ev = None
+    if req.save_as_evidence:
+        ev_lines = [
+            "=== POLEAXE DIFFERENTIAL AUTH REPLAY MATRIX ===",
+            f"Timestamp: {res['timestamp_utc']}",
+            f"Target: {res['method']} {res['url']}",
+            f"Overall Verdict: {res['overall_verdict']} (confidence={res['overall_confidence']}%)",
+            "",
+            "=== COMPARISONS ===",
+            json.dumps(res["comparisons"], indent=2),
+            "",
+        ]
+        for ctx_name, ctx_data in res["contexts"].items():
+            ev_lines.extend([
+                f"=== CONTEXT: {ctx_name.upper()} (HTTP {ctx_data['status_code']}) ===",
+                f"cURL PoC: {ctx_data['redacted_curl']}",
+                "",
+                ctx_data["sanitized_request"],
+                "",
+                ctx_data["sanitized_response"],
+                "",
+            ])
+        blob = "\n".join(ev_lines).encode("utf-8")
+        unique = uuid.uuid4().hex[:12]
+        key = f"projects/{proj.id}/evidence/diff_replay_{int(datetime.now(timezone.utc).timestamp())}_{unique}.http.txt"
+        sha, size = storage_service.put_bytes(key, blob, "text/plain")
+        ev = Evidence(
+            project_id=proj.id,
+            finding_id=req.finding_id,
+            title=req.evidence_title or f"Differential Auth Replay [{res['overall_verdict']}] {req.method} {req.url[:50]}",
+            evidence_type="http_exchange",
+            filename=os.path.basename(key),
+            storage_key=key,
+            sha256=sha,
+            mime_type="text/plain",
+            size_bytes=size,
+            redaction_state="sanitized",
+            source_tool="differential_auth_replay",
+        )
+        db.add(ev)
+        db.commit()
+        db.refresh(ev)
+        saved_ev = {"id": ev.id, "sha256": ev.sha256}
+
+    record_audit(
+        db,
+        actor=user.email,
+        action="validation.diff_replay",
+        owner_id=user.id,
+        project_id=proj.id,
+        target_ref=req.url,
+        meta={"verdict": res["overall_verdict"], "confidence": res["overall_confidence"]},
+    )
     res["saved_evidence"] = saved_ev
     return res
 
@@ -1506,9 +1845,16 @@ async def upload_evidence(
     if finding_id:
         _require_finding_in_project(db, proj.id, finding_id)
 
-    raw = await file.read()
-    if len(raw) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Evidence file exceeds 25 MB limit.")
+    max_upload_bytes = 25 * 1024 * 1024
+    upload_chunks = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        if len(upload_chunks) + len(chunk) > max_upload_bytes:
+            raise HTTPException(status_code=413, detail="Evidence file exceeds 25 MB limit.")
+        upload_chunks.extend(chunk)
+    raw = bytes(upload_chunks)
 
     safe_name = os.path.basename(file.filename or "evidence.bin").replace("..", "").replace("/", "_").replace("\\", "_")
     mime = file.content_type or "application/octet-stream"

@@ -21,6 +21,7 @@ class RegisterSessionRequest(BaseModel):
     exclude_host_patterns: list[str] = []
     allowed_ports: list[int] = [80, 443]
     project_lab_cidrs: list[str] = []
+    exclude_cidrs: list[str] = []
     per_host_rate_limit_req_per_sec: float = 10.0
 
 
@@ -130,11 +131,14 @@ class EgressForwardProxy:
         method, target, version = parts[0].upper(), parts[1], parts[2]
         headers: dict[str, str] = {}
         raw_header_lines: list[str] = []
+        host_header_count = 0
         for line in lines[1:]:
             if not line or ":" not in line:
                 continue
             k, v = line.split(":", 1)
             kl = k.strip().lower()
+            if kl == "host":
+                host_header_count += 1
             headers[kl] = v.strip()
             if kl not in (
                 "proxy-authorization",
@@ -144,6 +148,10 @@ class EgressForwardProxy:
                 "keep-alive",
             ):
                 raw_header_lines.append(line)
+
+        if method != "CONNECT" and host_header_count > 1:
+            await self._send_error(client_writer, 400, "Bad Request", "Duplicate Host headers rejected")
+            return
 
         job_id = self._extract_job_id(headers)
         if not job_id:
@@ -169,9 +177,13 @@ class EgressForwardProxy:
                 port = int(port_part) if port_part else 443
                 scheme = "https" if port == 443 else "http"
                 url_host = f"[{host_part}]" if ":" in host_part else host_part
-                decision = self.policy_engine.validate_url(job_id, f"{scheme}://{url_host}:{port}/")
+                decision = await asyncio.to_thread(
+                    self.policy_engine.validate_url,
+                    job_id,
+                    f"{scheme}://{url_host}:{port}/",
+                )
             else:
-                decision = self.policy_engine.validate_url(job_id, target)
+                decision = await asyncio.to_thread(self.policy_engine.validate_url, job_id, target)
         except EgressPolicyError as exc:
             await self._send_error(client_writer, 403, "Forbidden", f"Egress policy blocked: {exc}")
             return
@@ -219,11 +231,14 @@ def create_egress_control_app(
     registry: EgressSessionRegistry,
     proxy: EgressForwardProxy,
     control_secret: str | None = None,
+    require_secret: bool = False,
 ) -> FastAPI:
     app = FastAPI(title="POLEAXE Egress Gateway Control", docs_url=None, redoc_url=None)
 
     def _require_control_secret(x_egress_control_secret: str | None = Header(default=None)) -> None:
         if not control_secret:
+            if require_secret:
+                raise HTTPException(status_code=503, detail="Fail-closed: EGRESS_CONTROL_SECRET is not configured.")
             return
         if not x_egress_control_secret or not hmac.compare_digest(x_egress_control_secret, control_secret):
             raise HTTPException(status_code=403, detail="Invalid or missing egress control secret.")
@@ -239,6 +254,7 @@ def create_egress_control_app(
                 exclude_host_patterns=tuple(req.exclude_host_patterns),
                 allowed_ports=tuple(req.allowed_ports),
                 project_lab_cidrs=tuple(req.project_lab_cidrs),
+                exclude_cidrs=tuple(req.exclude_cidrs),
                 per_host_rate_limit_req_per_sec=req.per_host_rate_limit_req_per_sec,
             ),
         )

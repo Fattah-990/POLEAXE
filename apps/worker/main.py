@@ -32,14 +32,18 @@ def main() -> None:
 
     while not shutdown.is_set():
         try:
-            job_id = runner.poll_once(
-                lambda payload, on_line, cancel_ev: run_subprocess_isolated(
+            def _exec(payload, on_line, cancel_ev):
+                job_proxy = str(payload.get("_egress_proxy_url") or proxy_url)
+                timeout_sec = float(payload.get("timeout_seconds", 300.0))
+                return run_subprocess_isolated(
                     cmd=payload["cmd"],
-                    env_extra={"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url},
+                    env_extra={"HTTP_PROXY": job_proxy, "HTTPS_PROXY": job_proxy},
                     on_line=on_line,
                     cancel_event=cancel_ev,
+                    timeout_seconds=timeout_sec,
                 )
-            )
+
+            job_id = runner.poll_once(_exec)
             if job_id is None:
                 shutdown.wait(timeout=poll_interval)
         except Exception as exc:

@@ -18,7 +18,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from packages.scope_engine.engine import ScopeEngine, ScopeBlockedError
 
@@ -26,17 +26,27 @@ from packages.scope_engine.engine import ScopeEngine, ScopeBlockedError
 SECRET_PATTERNS = [
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s\r\n\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:set-)?cookie\s*:\s*)[^\r\n]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(x-(?:api-key|auth-token|access-token)\s*:\s*)[^\s\r\n\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:@/\s]+:)[^@/\s]+(@)"), r"\1[REDACTED]\2"),
     (re.compile(r"(?i)((?:api[_-]?key|secret|token|password|passwd|access_token)\s*[=:]\s*)[^\s&\"',\r\n]+"), r"\1[REDACTED]"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"ghp_[A-Za-z0-9]{36}"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"(?:github_pat_[A-Za-z0-9_]{20,}|gh[opsu]_[A-Za-z0-9]{36})"), "[REDACTED_GITHUB_TOKEN]"),
     (re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "[REDACTED_JWT]"),
 ]
 
 
-def redact_sensitive(text: str) -> str:
+def redact_sensitive(text: str, extra_secrets: Optional[Iterable[str]] = None) -> str:
     if not text:
         return text
     redacted = text
+    if extra_secrets:
+        unique_secrets = sorted(
+            {s for s in extra_secrets if isinstance(s, str) and len(s) >= 4},
+            key=len,
+            reverse=True,
+        )
+        for sec in unique_secrets:
+            redacted = redacted.replace(sec, "[REDACTED_VAULT]")
     for pattern, repl in SECRET_PATTERNS:
         redacted = pattern.sub(repl, redacted)
     return redacted
@@ -119,6 +129,7 @@ class ExecutionContext:
     on_log: Optional[Callable[[str, str], None]] = None  # (stream, line)
     is_cancelled: Optional[Callable[[], bool]] = None
     repositories_dir: str = "/data/repositories"
+    extra_redact_values: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -231,12 +242,14 @@ class ToolAdapter(ABC):
             start_new_session=True,
         )
 
-        event_q: "queue.Queue[Optional[tuple[str, str]]]" = queue.Queue(maxsize=4096)
+        event_q: "queue.Queue[tuple[str, str]]" = queue.Queue(maxsize=4096)
+        stdout_done = threading.Event()
+        stderr_done = threading.Event()
 
-        def _reader(stream_name: str, pipe):
+        def _reader(stream_name: str, pipe, done_event: threading.Event):
             try:
                 for raw_line in iter(pipe.readline, ""):
-                    clean = redact_sensitive(raw_line.rstrip("\r\n"))
+                    clean = redact_sensitive(raw_line.rstrip("\r\n"), ctx.extra_redact_values)
                     try:
                         event_q.put((stream_name, clean), timeout=1.0)
                     except queue.Full:
@@ -249,13 +262,10 @@ class ToolAdapter(ABC):
                     pipe.close()
                 except Exception:
                     pass
-                try:
-                    event_q.put((stream_name, "__EOF__"), timeout=1.0)
-                except queue.Full:
-                    pass
+                done_event.set()
 
-        t_out = threading.Thread(target=_reader, args=("stdout", proc.stdout), daemon=True)
-        t_err = threading.Thread(target=_reader, args=("stderr", proc.stderr), daemon=True)
+        t_out = threading.Thread(target=_reader, args=("stdout", proc.stdout, stdout_done), daemon=True)
+        t_err = threading.Thread(target=_reader, args=("stderr", proc.stderr, stderr_done), daemon=True)
         t_out.start()
         t_err.start()
 
@@ -277,21 +287,17 @@ class ToolAdapter(ABC):
                 except subprocess.TimeoutExpired:
                     pass
 
-        eof_streams = set()
         try:
             deadline = start + ctx.timeout_seconds
             while True:
                 # Drain any queued output lines with short 100ms timeout
                 try:
                     stream_name, line = event_q.get(timeout=0.1)
-                    if line == "__EOF__":
-                        eof_streams.add(stream_name)
-                    else:
-                        target_list = stdout_lines if stream_name == "stdout" else stderr_lines
-                        if len(target_list) < max_lines_per_stream:
-                            target_list.append(line)
-                        if ctx.on_log:
-                            ctx.on_log(stream_name, line)
+                    target_list = stdout_lines if stream_name == "stdout" else stderr_lines
+                    if len(target_list) < max_lines_per_stream:
+                        target_list.append(line)
+                    if ctx.on_log:
+                        ctx.on_log(stream_name, line)
                 except queue.Empty:
                     pass
 
@@ -307,7 +313,7 @@ class ToolAdapter(ABC):
                     _terminate_process_group()
                     break
 
-                if proc.poll() is not None and len(eof_streams) >= 2 and event_q.empty():
+                if proc.poll() is not None and stdout_done.is_set() and stderr_done.is_set() and event_q.empty():
                     break
 
             t_out.join(timeout=2.0)
@@ -317,8 +323,6 @@ class ToolAdapter(ABC):
             while not event_q.empty():
                 try:
                     stream_name, line = event_q.get_nowait()
-                    if line == "__EOF__":
-                        continue
                     target_list = stdout_lines if stream_name == "stdout" else stderr_lines
                     if len(target_list) < max_lines_per_stream:
                         target_list.append(line)
@@ -350,6 +354,8 @@ class ToolAdapter(ABC):
             raise ValueError("At least one target is required.")
         validated = []
         for t in targets:
+            if not isinstance(t, str) or any(ch in t for ch in ("\r", "\n", "\x00")):
+                raise ValueError("Target contains forbidden control characters.")
             scope_engine.assert_allowed(t)
             validated.append(t.strip())
         return validated

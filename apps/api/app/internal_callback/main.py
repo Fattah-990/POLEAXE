@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import os
 from pathlib import Path
@@ -37,10 +38,17 @@ def build_app():
         '{}',
     )
     worker_secrets = json.loads(secrets_raw)
-    jwt_secret = os.environ.get("INTERNAL_JWT_SECRET", "dev-only-internal-jwt-secret-change-me")
-    control_secret = os.environ.get("CONTROL_INTERNAL_SECRET", "dev-only-control-secret-change-me")
+    env_mode = os.environ.get("ENVIRONMENT", "production").strip().lower()
+    jwt_secret = os.environ.get("INTERNAL_JWT_SECRET", "dev-only-internal-jwt-secret-change-me").strip()
+    control_secret = os.environ.get("CONTROL_INTERNAL_SECRET", "dev-only-control-secret-change-me").strip()
+    egress_control_secret = os.environ.get("EGRESS_CONTROL_SECRET", "").strip()
     egress_control_url = os.environ.get("EGRESS_CONTROL_URL", "http://egress-gateway:8081")
     artifact_root = Path(os.environ.get("ARTIFACT_ROOT", "/tmp/poleaxe_artifacts"))
+
+    if env_mode == "production":
+        for name, val in (("INTERNAL_JWT_SECRET", jwt_secret), ("CONTROL_INTERNAL_SECRET", control_secret)):
+            if not val or val.startswith("dev-only-") or "REPLACE_WITH" in val or len(val) < 16:
+                raise RuntimeError(f"Fail-closed: {name} must be configured with a strong secret in production.")
 
     store = InMemoryCallbackStore(artifact_root=artifact_root)
     verifier = WorkerHMACVerifier(worker_secrets=worker_secrets)
@@ -56,13 +64,15 @@ def build_app():
         req: EnqueueControlRequest,
         x_control_secret: str | None = Header(default=None),
     ):
-        if x_control_secret != control_secret:
+        if not x_control_secret or not hmac.compare_digest(x_control_secret, control_secret):
             raise HTTPException(status_code=403, detail="Control secret tidak valid")
 
         # Sinkronkan policy job ke Egress Gateway via control_plane sebelum antrean dibuka
-        with httpx.Client(timeout=5.0) as client:
+        egress_headers = {"X-Egress-Control-Secret": egress_control_secret} if egress_control_secret else {}
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
             r = client.post(
                 f"{egress_control_url}/internal/egress/sessions",
+                headers=egress_headers,
                 json={
                     "job_id": req.job_id,
                     "project_id": req.project_id,
@@ -91,7 +101,7 @@ def build_app():
         job_id: str,
         x_control_secret: str | None = Header(default=None),
     ):
-        if x_control_secret != control_secret:
+        if not x_control_secret or not hmac.compare_digest(x_control_secret, control_secret):
             raise HTTPException(status_code=403, detail="Control secret tidak valid")
         job = store.jobs.get(job_id)
         if not job:

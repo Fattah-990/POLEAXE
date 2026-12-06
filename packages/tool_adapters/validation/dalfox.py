@@ -2,6 +2,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, Dict, List
+from urllib.parse import urlparse
 from packages.scope_engine.engine import ScopeEngine
 from packages.tool_adapters.base import (
     ExecutionResult,
@@ -16,7 +17,7 @@ class DalfoxAdapter(ToolAdapter):
     name = "Dalfox (Targeted XSS)"
     category = "validation"
     binary_name = "dalfox"
-    adapter_version = "1.0.5"
+    adapter_version = "1.0.7"
     risk_class = "high"
     requires_explicit_approval = True
     description = "Targeted reflected XSS parameter validation with rate throttling, RoE headers, and mandatory human approval."
@@ -50,6 +51,7 @@ class DalfoxAdapter(ToolAdapter):
                 {"name": "delay_ms", "label": "Delay Between Requests (ms)", "type": "number", "min": 100, "max": 2000, "default": 250},
                 {"name": "workers", "label": "Workers", "type": "number", "min": 1, "max": 10, "default": 5},
                 {"name": "only_discovery", "label": "Reflection Discovery Only", "type": "boolean", "default": False},
+                {"name": "skip_bav", "label": "Skip BAV Checks (Open Redirect / SSTI / CRLF / SQLi)", "type": "boolean", "default": False},
                 {"name": "custom_headers", "label": "Custom RoE Headers (Optional, e.g. X-Bug-Bounty: handle;; Cookie: ...)", "type": "text", "default": ""},
             ]
         }
@@ -70,6 +72,7 @@ class DalfoxAdapter(ToolAdapter):
         delay_ms = int(config.get("delay_ms", preset["delay_ms"]))
         workers = int(config.get("workers", preset["workers"]))
         only_discovery = bool(config.get("only_discovery", preset["only_discovery"]))
+        skip_bav = bool(config.get("skip_bav", False))
         if not (100 <= delay_ms <= 2000):
             raise ValueError("delay_ms must be between 100 and 2000")
         if not (1 <= workers <= 10):
@@ -79,6 +82,7 @@ class DalfoxAdapter(ToolAdapter):
             "delay_ms": delay_ms,
             "workers": workers,
             "only_discovery": only_discovery,
+            "skip_bav": skip_bav,
             "custom_headers": custom_headers,
             "timeout_seconds": preset["timeout_seconds"],
         }
@@ -93,11 +97,12 @@ class DalfoxAdapter(ToolAdapter):
             "--silence",
             "--no-color",
             "--no-spinner",
-            "--skip-bav",
             "--delay", str(validated_config["delay_ms"]),
             "--worker", str(validated_config["workers"]),
             "--timeout", "10",
         ]
+        if validated_config.get("skip_bav"):
+            argv.append("--skip-bav")
         if validated_config.get("only_discovery"):
             argv.append("--only-discovery")
         for hdr in validated_config.get("custom_headers", []):
@@ -133,6 +138,7 @@ class DalfoxAdapter(ToolAdapter):
         for item in items:
             param = str(item.get("param") or "unknown")
             poc_url = str(item.get("data") or item.get("url") or "")
+            host_only = (urlparse(poc_url).hostname or "").strip().lower() if poc_url else ""
             sev = str(item.get("severity") or "medium").lower()
             if sev not in {"info", "low", "medium", "high", "critical"}:
                 sev = "medium"
@@ -141,7 +147,7 @@ class DalfoxAdapter(ToolAdapter):
                     title=f"Reflected XSS Candidate on parameter '{param}'",
                     severity=sev,
                     confidence="medium",
-                    affected_asset=poc_url,
+                    affected_asset=host_only or poc_url,
                     endpoint=poc_url,
                     description=f"Dalfox detected XSS reflection/payload execution candidate on parameter '{param}'.",
                     impact="Requires manual browser verification in Controlled Validation Lab before reporting.",

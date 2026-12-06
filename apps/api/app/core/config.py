@@ -19,13 +19,14 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     APP_NAME: str = "POLEAXE Unified Offensive Security Workbench"
-    APP_VERSION: str = "1.0.6"
+    APP_VERSION: str = "1.0.7"
     API_V1_PREFIX: str = "/api/v1"
     ENVIRONMENT: str = "production"  # development, staging, production, testing
     SECRET_KEY: str = Field(
         default="",
         validation_alias=AliasChoices("SECRET_KEY", "POLEAXE_SECRET_KEY"),
     )
+    POLEAXE_VAULT_KEY: str = ""
     EGRESS_CONTROL_SECRET: str = ""
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
 
@@ -80,6 +81,11 @@ class Settings(BaseSettings):
         if not self.SECRET_KEY or "REPLACE_WITH" in self.SECRET_KEY or len(self.SECRET_KEY) < 32:
             raise RuntimeError(
                 "Insecure POLEAXE_SECRET_KEY detected in production. "
+                "Generate a 64-char random hex secret (openssl rand -hex 32)."
+            )
+        if not self.EGRESS_CONTROL_SECRET or "REPLACE_WITH" in self.EGRESS_CONTROL_SECRET or len(self.EGRESS_CONTROL_SECRET) < 16:
+            raise RuntimeError(
+                "Insecure or missing EGRESS_CONTROL_SECRET detected in production. "
                 "Generate a 64-char random hex secret (openssl rand -hex 32)."
             )
         if self.DEFAULT_ADMIN_PASSWORD:
