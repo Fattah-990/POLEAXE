@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.0.6-ea580c?style=flat-square" alt="Release v1.0.6" />
-  <img src="https://img.shields.io/badge/CI-passing-238636?style=flat-square" alt="CI Passing" />
+  <a href="https://github.com/Fattah-990/POLEAXE/releases"><img src="https://img.shields.io/github/v/release/Fattah-990/POLEAXE?style=flat-square&amp;color=ea580c" alt="Latest Release" /></a>
+  <a href="https://github.com/Fattah-990/POLEAXE/actions/workflows/ci.yml"><img src="https://github.com/Fattah-990/POLEAXE/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/license-MIT-1f6feb?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/stack-7%20hardened%20containers%20%2B%20s3-b45309?style=flat-square" alt="7 Hardened Containers" />
   <img src="https://img.shields.io/badge/scanners-10%20registered%20adapters-b91c1c?style=flat-square" alt="10 Scanners" />
@@ -18,14 +18,14 @@
 </p>
 
 <p align="center">
-  <a href="#-quick-start">Quick Start</a> &bull;
-  <a href="#-workbench-modules">Workbench Modules</a> &bull;
-  <a href="#-system-architecture">Architecture</a> &bull;
-  <a href="#-fail-closed-security--guardrails">Security Guardrails</a> &bull;
-  <a href="#-10-integrated-scanners--adapters">10 Scanners</a> &bull;
-  <a href="#-interface-showcase">UI Showcase</a> &bull;
-  <a href="#-cli-reference">CLI Reference</a> &bull;
-  <a href="#-configuration--troubleshooting">Configuration</a>
+  <a href="#quick-start">Quick Start</a> &bull;
+  <a href="#workbench-modules">Workbench Modules</a> &bull;
+  <a href="#system-architecture">Architecture</a> &bull;
+  <a href="#fail-closed-security--guardrails">Security Guardrails</a> &bull;
+  <a href="#10-integrated-scanners--adapters">10 Scanners</a> &bull;
+  <a href="#interface-showcase">UI Showcase</a> &bull;
+  <a href="#cli-reference">CLI Reference</a> &bull;
+  <a href="#configuration--troubleshooting">Configuration</a>
 </p>
 
 > [!WARNING]
@@ -49,16 +49,16 @@ Every job runs through **zero-shell argument-array execution (`shell=False`)**, 
 
 ## Table of Contents
 
-* [What's New in v1.0.6](#-whats-new-in-v106)
-* [Workbench Modules](#-workbench-modules)
-* [Interface Showcase](#-interface-showcase)
-* [System Architecture](#-system-architecture)
-* [Fail-Closed Security & Guardrails](#-fail-closed-security--guardrails)
-* [10 Integrated Scanners & Adapters](#-10-integrated-scanners--adapters)
-* [Quick Start](#-quick-start)
-* [CLI Reference](#-cli-reference)
-* [Configuration & Troubleshooting](#-configuration--troubleshooting)
-* [License](#-license)
+* [What's New in v1.0.6](#whats-new-in-v106)
+* [Workbench Modules](#workbench-modules)
+* [Interface Showcase](#interface-showcase)
+* [System Architecture](#system-architecture)
+* [Fail-Closed Security & Guardrails](#fail-closed-security--guardrails)
+* [10 Integrated Scanners & Adapters](#10-integrated-scanners--adapters)
+* [Quick Start](#quick-start)
+* [CLI Reference](#cli-reference)
+* [Configuration & Troubleshooting](#configuration--troubleshooting)
+* [License](#license)
 
 ---
 
@@ -108,7 +108,7 @@ POLEAXE organizes the offensive security lifecycle into dedicated, interconnecte
 POLEAXE isolates ingress, web presentation, control-plane logic, task brokering, non-root scanner execution, outbound egress, and persistence on an internal `control_plane` network:
 
 ```mermaid
-flowchart LR
+flowchart TB
     User["Operator Browser"] --> Caddy["Caddy 2.8 Reverse Proxy<br/>poleaxe-caddy-1 :80 / :443"]
     Caddy --> Web["Next.js Web UI<br/>poleaxe-web-1 :3000"]
     Caddy --> API["FastAPI Control Plane<br/>poleaxe-api-1 :8000"]
@@ -179,6 +179,7 @@ Registered in `packages/tool_adapters/registry.py` (`ToolRegistry`) and executed
 * Linux (Kali, Ubuntu, Debian, or Parrot recommended) or WSL2
 * **Docker Engine** & **Docker Compose** (v2 `docker compose` or v1 `docker-compose`)
 * **Git**
+* **Hardware:** Minimum **4 GB RAM**, **2 vCPU**, and **10 GB free disk space** (**8 GB RAM** recommended for concurrent `amass`, `katana`, and `nuclei` workloads)
 
 ### Install & Launch
 
@@ -195,6 +196,26 @@ poleaxe start
 
 *(To enable the optional MinIO S3 evidence backend, set `STORAGE_BACKEND=s3` in `.env` and start Compose with `--profile s3`.)*
 
+> [!TIP]
+> **Local HTTP / LAN Access:** If testing over plain `http://localhost` or a LAN IP and your browser rejects session cookies, set `COOKIE_SECURE=false` in `.env` and run `poleaxe restart`.
+
+### First Scan Workflow (60 Seconds)
+
+1. **Create Project & Scope:** Open **Projects & Scope**, add authorized target domains/CIDRs, and confirm Rules of Engagement.
+2. **Run Passive Recon:** Open **Reconnaissance (`/recon`)**, pick `subfinder` with the **Passive Safe** preset, click **Preview Command & Validate Scope**, then dispatch.
+3. **Chain & Triage:** Load discovered assets into `httpx` via one-click **Load Subdomains**, then review and approve candidates in **Hunt & Intelligence (`/hunt`)**.
+4. **Monitor & Audit:** Track live worker output in **Execution Monitor (`/monitor`)** and verify log integrity via **Settings & Audit (`/settings`)**.
+
+### Upgrading & Clean Reset
+
+```bash
+# Pull latest updates and rebuild containers (preserves database & evidence volumes)
+git pull origin master && docker compose up -d --build
+
+# Full clean reset (WARNING: permanently deletes database, repos, and evidence volumes)
+docker compose down -v
+```
+
 ---
 
 ## CLI Reference
@@ -209,7 +230,7 @@ The `poleaxe` CLI (`/usr/local/bin/poleaxe` -> `scripts/poleaxe`) resolves its r
 | `poleaxe status` | `ps` | Displays live container health status and exposed ports (`docker compose ps`). |
 | `poleaxe logs [service]` | - | Tails the last 50 log lines live (`docker compose logs -f --tail=50`, e.g., `poleaxe logs worker` or `poleaxe logs api`). |
 | `poleaxe test` | - | Runs the full backend verification suite inside the `api` container (`pytest /app/apps/api/tests -q`). |
-| `poleaxe version` | `-v`, `--version` | Displays the POLEAXE ASCII banner and active Git release tag (`v1.0.6`). |
+| `poleaxe version` | `-v`, `--version` | Displays the POLEAXE ASCII banner and active Git release tag (e.g., `v1.0.6.1`). |
 
 ---
 
@@ -255,7 +276,7 @@ Reject or filter dead subdomains in **Hunt & Intelligence** before running batch
 If you updated `POSTGRES_PASSWORD` in `.env` while keeping an existing local `postgres_data` volume, synchronize the PostgreSQL role password with `.env`:
 
 ```bash
-cd ~/poleaxe && set -a && . ./.env && set +a && \
+cd ~/POLEAXE && set -a && . ./.env && set +a && \
 sudo docker compose exec -T postgres psql -U "$POSTGRES_USER" -d postgres \
   -c "ALTER USER \"$POSTGRES_USER\" WITH PASSWORD '$POSTGRES_PASSWORD';" && \
 poleaxe start
