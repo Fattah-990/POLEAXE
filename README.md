@@ -43,7 +43,7 @@ Every job runs through **zero-shell argument-array execution (`shell=False`)**, 
 
 | Core Scanners | Container Stack | Execution Safety | Live Telemetry | Accountability | Access & Secrets |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **10 Adapters** (`subfinder..dalfox`) | **7 Core + Optional MinIO (`s3`)** | **Fail-Closed DNS & RoE** | **Real-Time SSE Monitor** | **SHA-256 Hash Chain** | **TOTP MFA + AuthVault** |
+| **10 Adapters** (`subfinder..sqlmap_limited`) | **7 Core + Optional MinIO (`s3`)** | **Fail-Closed DNS & RoE** | **Real-Time SSE Monitor** | **SHA-256 Hash Chain** | **TOTP MFA + AuthVault** |
 
 ---
 
@@ -78,13 +78,13 @@ Every job runs through **zero-shell argument-array execution (`shell=False`)**, 
 POLEAXE organizes the offensive security lifecycle into dedicated, interconnected modules inside the Web UI:
 
 1. **Dashboard & Projects / Scope:** Manage multi-engagement workspaces, target boundaries, and active scope contexts.
-2. **Reconnaissance (`/recon`):** Run passive OSINT and active discovery (`subfinder`, `amass`, `gau`, `httpx`, `naabu`, `katana`) with **Safety Presets** and **Preview Command & Validate Scope** before dispatch.
+2. **Reconnaissance:** Run passive OSINT and active discovery (`subfinder`, `amass`, `gau`, `httpx`, `naabu`, `katana`) with **Safety Presets** and **Preview Command & Validate Scope** before dispatch.
 3. **Scanning & Enum:** Launch template-based vulnerability scanning (`nuclei`) and content/endpoint fuzzing (`ffuf`) with strict rate and timeout caps.
-4. **Hunt & Intelligence (`/hunt`):** Review automated candidate actions from delta diffs and misconfigurations, approve individually, or run batched probes.
+4. **Hunt & Intelligence:** Review automated candidate actions from delta diffs and misconfigurations, approve individually, or run batched probes.
 5. **Findings & Validation Lab:** Triage findings and run explicitly approved targeted validation (`dalfox`, `sqlmap_limited`).
 6. **Repository Center, Evidence Manager & Reports:** Manage repositories (`/data/repositories`), persist local or S3/MinIO evidence (`poleaxe-evidence`), and generate reports.
-7. **Execution Monitor (`/monitor`):** Inspect redacted command previews, job history, SSE worker output, and fail-closed scope blocks in real time.
-8. **Settings & Audit (`/settings`):** Monitor control-plane security posture, configure **RFC 6238 TOTP MFA**, rotate operator passwords, and verify the **SHA-256 Audit Hash Chain**.
+7. **Execution Monitor:** Inspect redacted command previews, job history, SSE worker output, and fail-closed scope blocks in real time.
+8. **Settings & Audit:** Monitor control-plane security posture, configure **RFC 6238 TOTP MFA**, rotate operator passwords, and verify the **SHA-256 Audit Hash Chain**.
 
 ---
 
@@ -109,15 +109,15 @@ POLEAXE isolates ingress, web presentation, control-plane logic, task brokering,
 
 ```mermaid
 flowchart TB
-    User["Operator Browser"] --> Caddy["Caddy 2.8 Reverse Proxy<br/>poleaxe-caddy-1 :80 / :443"]
-    Caddy --> Web["Next.js Web UI<br/>poleaxe-web-1 :3000"]
-    Caddy --> API["FastAPI Control Plane<br/>poleaxe-api-1 :8000"]
+    User["Operator Browser"] --> Caddy["Caddy 2.8 Reverse Proxy<br/>poleaxe-caddy-1 (:80 / :443)"]
+    Caddy --> Web["Next.js Web UI<br/>poleaxe-web-1 (:3000)"]
+    Caddy --> API["FastAPI Control Plane<br/>poleaxe-api-1 (:8000)"]
 
-    API --> PG[("PostgreSQL 16<br/>poleaxe-postgres-1 :5432<br/>State, AuthVault & Audit")]
-    API --> Redis[("Redis 7<br/>poleaxe-redis-1 :6379<br/>Celery & SSE Pub/Sub")]
+    API --> PG[("PostgreSQL 16<br/>poleaxe-postgres-1 (:5432)<br/>State, AuthVault & Audit")]
+    API --> Redis[("Redis 7<br/>poleaxe-redis-1 (:6379)<br/>Celery & SSE Pub/Sub")]
     API -. "Optional profile: s3" .-> MinIO[("MinIO S3 Storage<br/>:9000 API / :9001 Console")]
 
-    Redis --> Worker["Non-Root Celery Worker<br/>poleaxe-worker-1<br/>10 Adapters | shell=False"]
+    Redis <--> Worker["Non-Root Celery Worker<br/>poleaxe-worker-1<br/>10 Adapters | shell=False"]
     Worker --> ScopeEngine{"Worker Scope Engine<br/>SCOPE_RESOLVE_DNS=true<br/>ALLOW_PRIVATE_LAB=false"}
     ScopeEngine -- "DNS Fail / Out-of-Scope" --> Blocked["BLOCKED & Logged<br/>Zero Target Traffic"]
     ScopeEngine -- "Verified In-Scope" --> Egress["Egress Gateway<br/>poleaxe-egress-gateway-1<br/>Control :8081"]
@@ -192,9 +192,9 @@ poleaxe start
 
 1. **Auto-Bootstrap:** On first run, `poleaxe start` copies `.env.example` -> `.env` (`chmod 600`) and populates random cryptographic secrets for `POLEAXE_SECRET_KEY`, `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, and `EGRESS_CONTROL_SECRET`.
 2. **Health Check Wait:** Docker Compose starts all **7 core containers** using `up -d --wait` until every service reports `Healthy` and prints `[OK] UI active at http://localhost`.
-3. **Create First Operator:** Open **`http://localhost`** in your browser - POLEAXE automatically opens the **First-Run Bootstrap (Create Operator)** screen for initial account creation. *(If testing over plain `http://localhost` and session cookies are rejected by your browser, set `COOKIE_SECURE=false` in `.env` and run `poleaxe restart`.)*
+3. **Create First Operator:** Open **`http://localhost`** in your browser - POLEAXE automatically opens the **First-Run Bootstrap (Create Operator)** screen for initial account creation.
 
-*(To enable the optional MinIO S3 evidence backend, set `STORAGE_BACKEND=s3` in `.env` and start Compose with `--profile s3`.)*
+*(To enable the optional MinIO S3 evidence backend, set `STORAGE_BACKEND=s3` in `.env` and run `sudo docker compose --profile s3 up -d --wait`.)*
 
 > [!TIP]
 > **Local HTTP / LAN Access:** If testing over plain `http://localhost` or a LAN IP and your browser rejects session cookies, set `COOKIE_SECURE=false` in `.env` and run `poleaxe restart`.
@@ -210,10 +210,11 @@ poleaxe start
 
 ```bash
 # Pull latest updates and rebuild containers (preserves database & evidence volumes)
-git pull origin master && docker compose up -d --build
+# Omit sudo if your Linux user is already in the docker group
+git pull origin master && sudo docker compose up -d --build
 
 # Full clean reset (WARNING: permanently deletes database, repos, and evidence volumes)
-docker compose down -v
+sudo docker compose down -v
 ```
 
 ---
