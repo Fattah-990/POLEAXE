@@ -108,19 +108,20 @@ POLEAXE organizes the offensive security lifecycle into dedicated, interconnecte
 POLEAXE isolates ingress, web presentation, control-plane logic, task brokering, non-root scanner execution, outbound egress, and persistence on an internal `control_plane` network:
 
 ```mermaid
+%%{init: {'flowchart': {'htmlLabels': false, 'padding': 18}}}%%
 flowchart TB
-    User["Operator Browser"] --> Caddy["Caddy 2.8 Reverse Proxy<br/>poleaxe-caddy-1 (:80 / :443)"]
-    Caddy --> Web["Next.js Web UI<br/>poleaxe-web-1 (:3000)"]
-    Caddy --> API["FastAPI Control Plane<br/>poleaxe-api-1 (:8000)"]
+    User["Operator Browser"] --> Caddy["Caddy 2.8 Proxy<br/>Ingress :80 / :443"]
+    Caddy --> Web["Next.js Web UI<br/>Port :3000"]
+    Caddy --> API["FastAPI Control Plane<br/>Port :8000"]
 
-    API --> PG[("PostgreSQL 16<br/>poleaxe-postgres-1 (:5432)<br/>State, AuthVault & Audit")]
-    API --> Redis[("Redis 7<br/>poleaxe-redis-1 (:6379)<br/>Celery & SSE Pub/Sub")]
-    API -. "Optional profile: s3" .-> MinIO[("MinIO S3 Storage<br/>:9000 API / :9001 Console")]
+    API --> PG[("PostgreSQL 16<br/>State, AuthVault & Audit")]
+    API --> Redis[("Redis 7<br/>Celery & SSE Pub/Sub")]
+    API -. "Optional profile: s3" .-> MinIO[("MinIO S3 (Optional)<br/>:9000 API / :9001 UI")]
 
-    Redis <--> Worker["Non-Root Celery Worker<br/>poleaxe-worker-1<br/>10 Adapters | shell=False"]
-    Worker --> ScopeEngine{"Worker Scope Engine<br/>SCOPE_RESOLVE_DNS=true<br/>ALLOW_PRIVATE_LAB=false"}
+    Redis <--> Worker["Non-Root Celery Worker<br/>10 Adapters | shell=False"]
+    Worker --> ScopeEngine{"Worker Scope Engine<br/>Fail-Closed DNS & RoE"}
     ScopeEngine -- "DNS Fail / Out-of-Scope" --> Blocked["BLOCKED & Logged<br/>Zero Target Traffic"]
-    ScopeEngine -- "Verified In-Scope" --> Egress["Egress Gateway<br/>poleaxe-egress-gateway-1<br/>Control :8081"]
+    ScopeEngine -- "Verified In-Scope" --> Egress["Egress Gateway<br/>Control :8081"]
     Egress --> Target["Authorized Target"]
 ```
 
