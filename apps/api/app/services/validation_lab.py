@@ -761,8 +761,18 @@ def _run_negative_control_check(
             extra_secrets=extra_secrets,
             transport_override=transport_factory() if callable(transport_factory) else None,
         )
-    except Exception as exc:
-        return {"executed": False, "negative_control_url": neg_url, "reason": f"Negative control skipped: {exc}"}
+    except ScopeBlockedError:
+        return {
+            "executed": False,
+            "negative_control_url": neg_url,
+            "reason": "Negative control skipped: blocked by scope policy",
+        }
+    except Exception:
+        return {
+            "executed": False,
+            "negative_control_url": neg_url,
+            "reason": "Negative control skipped: probe request failed",
+        }
 
     fp_exist = _response_fingerprint(probe_status, probe_raw)
     fp_nonexist = _response_fingerprint(neg_res["status_code"], neg_raw)

@@ -78,8 +78,8 @@ def extract_etld1(host: str) -> str:
     return last2
 
 
-def _stable_id(prefix: str, key: str) -> str:
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+def _stable_id(prefix: str, raw_label: str) -> str:
+    digest = hashlib.sha256(raw_label.encode("utf-8")).hexdigest()[:12]
     return f"{prefix}_{digest}"
 
 
