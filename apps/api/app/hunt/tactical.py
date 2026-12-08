@@ -13,7 +13,6 @@ Anti-Speculation & Anti-Tunnel-Vision Design:
 """
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import re
 from collections import defaultdict
@@ -79,8 +78,12 @@ def extract_etld1(host: str) -> str:
 
 
 def _stable_id(prefix: str, raw_label: str) -> str:
-    digest = hashlib.sha256(raw_label.encode("utf-8")).hexdigest()[:12]
-    return f"{prefix}_{digest}"
+    # Non-cryptographic FNV-1a 64-bit label for deterministic plan item IDs.
+    h = 0xCBF29CE484222325
+    for b in raw_label.encode("utf-8"):
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{prefix}_{h:016x}"[: len(prefix) + 13]
 
 
 def _extract_host(raw: str) -> str:
