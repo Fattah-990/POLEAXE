@@ -214,10 +214,16 @@ class ToolAdapter(ABC):
         os.makedirs(ctx.work_dir, exist_ok=True)
 
         # Minimal clean environment; never expose backend secrets
+        xdg_cfg = os.path.join(ctx.work_dir, ".config")
+        xdg_cache = os.path.join(ctx.work_dir, ".cache")
+        os.makedirs(xdg_cfg, exist_ok=True)
+        os.makedirs(xdg_cache, exist_ok=True)
         clean_env = {
             "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
             "HOME": ctx.work_dir,
             "TMPDIR": ctx.work_dir,
+            "XDG_CONFIG_HOME": xdg_cfg,
+            "XDG_CACHE_HOME": xdg_cache,
             "LANG": "C.UTF-8",
         }
         clean_env.update(ctx.env_overrides)

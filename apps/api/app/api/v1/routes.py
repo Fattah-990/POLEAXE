@@ -45,6 +45,7 @@ from app.models.models import (
     JobApproval,
     JobEvent,
     Project,
+    ReconProviderConfig,
     Report,
     ScopeEntry,
     User,
@@ -54,8 +55,11 @@ from app.schemas.schemas import (
     AuthProfileCreate,
     ChangePasswordRequest,
     FindingCreate,
+    FindingPromoteRequest,
+    FindingReverifyRequest,
     FindingUpdate,
     JobApprovalCreate,
+    JobBatchCreateRequest,
     JobCreateRequest,
     JobPreviewRequest,
     LoginRequest,
@@ -63,6 +67,7 @@ from app.schemas.schemas import (
     MfaVerifyRequest,
     ProjectCreate,
     ProjectUpdate,
+    ReconProviderVaultUpdate,
     RegisterRequest,
     ReportCreateRequest,
     ScopeBulkImport,
@@ -74,8 +79,8 @@ from app.schemas.schemas import (
 )
 from app.scope.importer import ScopeImporter, _expand_domain_pattern
 from app.services.audit import record_audit, verify_audit_chain
-from app.vault.auth_vault import _aead_decrypt, _aead_encrypt
-from app.services.egress_client import revoke_egress_session
+from app.vault.auth_vault import _aead_decrypt, _aead_encrypt, decrypt_recon_providers, encrypt_recon_providers
+from app.services.egress_client import get_egress_telemetry, revoke_egress_session
 from app.services.reports import build_report_bytes
 from app.services.repositories import (
     ensure_default_resources,
@@ -83,8 +88,10 @@ from app.services.repositories import (
     search_repository_files,
     sync_repository,
 )
+from app.hunt.tactical import build_tactical_plan
 from app.services.storage import storage_service
-from app.services.validation_lab import execute_controlled_replay, execute_differential_auth_replay
+from app.services.remediation import generate_context_aware_remediation
+from app.services.validation_lab import execute_controlled_replay, execute_differential_auth_replay, execute_reverify_fix
 from app.workers.tasks import BrokerUnavailableError, build_scope_engine_for_project, dispatch_job
 from packages.scope_engine.engine import ScopeBlockedError, validate_scope_rule_syntax
 from packages.tool_adapters.base import redact_sensitive
@@ -1279,6 +1286,8 @@ def create_job(project_id: str, req: JobCreateRequest, user: User = Depends(get_
 
     if auth_profile_id:
         validated["auth_profile_id"] = auth_profile_id
+    if req.tool_key == "subfinder":
+        validated["_operator_user_id"] = user.id
 
     job = Job(
         project_id=proj.id,
@@ -1457,7 +1466,7 @@ async def stream_job_events(
 def _redact_job_config(cfg: dict) -> dict:
     if not isinstance(cfg, dict):
         return {}
-    safe = dict(cfg)
+    safe = {k: v for k, v in cfg.items() if not str(k).startswith("_")}
     if "custom_headers" in safe and isinstance(safe["custom_headers"], list):
         safe["custom_headers"] = [redact_sensitive(str(h)) for h in safe["custom_headers"]]
     return safe
@@ -1565,6 +1574,7 @@ def _serialize_finding(f: Finding) -> dict:
         "remediation": f.remediation,
         "analyst_notes": f.analyst_notes,
         "references": f.references_json,
+        "verification_spec": f.verification_spec_json,
         "created_at": f.created_at.isoformat(),
         "updated_at": f.updated_at.isoformat(),
     }
@@ -1689,6 +1699,7 @@ def validation_diff_replay(
             body=req.body,
             timeout_seconds=req.timeout_seconds,
             confirm_state_changing=req.confirm_state_changing,
+            run_negative_control=req.run_negative_control,
         )
     except ScopeBlockedError as exc:
         record_audit(
@@ -2135,4 +2146,496 @@ def system_settings(user: User = Depends(get_current_user)):
         "cookie_secure": settings.COOKIE_SECURE,
         "allow_public_registration": settings.ALLOW_PUBLIC_REGISTRATION,
         "repositories_dir": settings.REPOSITORIES_DIR,
+    }
+
+
+# ========================== R3: ENCRYPTED RECON PROVIDER VAULT ==========================
+@router.get("/settings/recon-providers")
+def get_recon_providers(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rec = db.query(ReconProviderConfig).filter(ReconProviderConfig.user_id == user.id).first()
+    if not rec:
+        return {"configured": False, "providers": [], "key_counts": {}, "updated_at": None}
+    try:
+        dec = decrypt_recon_providers(rec, settings.POLEAXE_VAULT_KEY or settings.SECRET_KEY)
+        key_counts = {k: len(v) for k, v in dec.items()}
+    except Exception:
+        key_counts = {}
+    return {
+        "configured": bool(rec.provider_names_json),
+        "providers": list(rec.provider_names_json or []),
+        "key_counts": key_counts,
+        "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
+    }
+
+
+@router.put("/settings/recon-providers")
+def upsert_recon_providers(
+    req: ReconProviderVaultUpdate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        nonce_b64, ct_b64, names = encrypt_recon_providers(
+            user.id, req.providers, settings.POLEAXE_VAULT_KEY or settings.SECRET_KEY
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    rec = db.query(ReconProviderConfig).filter(ReconProviderConfig.user_id == user.id).first()
+    if rec:
+        rec.nonce_b64 = nonce_b64
+        rec.ciphertext_b64 = ct_b64
+        rec.provider_names_json = names
+    else:
+        rec = ReconProviderConfig(
+            user_id=user.id,
+            nonce_b64=nonce_b64,
+            ciphertext_b64=ct_b64,
+            provider_names_json=names,
+        )
+        db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    record_audit(
+        db,
+        actor=user.email,
+        action="recon_providers.update",
+        owner_id=user.id,
+        target_ref=rec.id,
+        meta={"providers": names},
+    )
+    return {
+        "configured": bool(names),
+        "providers": names,
+        "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
+    }
+
+
+@router.delete("/settings/recon-providers")
+def delete_recon_providers(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rec = db.query(ReconProviderConfig).filter(ReconProviderConfig.user_id == user.id).first()
+    if rec:
+        rec_id = rec.id
+        db.delete(rec)
+        db.commit()
+        record_audit(db, actor=user.email, action="recon_providers.delete", owner_id=user.id, target_ref=rec_id)
+    return {"deleted": True}
+
+
+# ========================== R4: BATCH FAN-OUT (PER-HOST SEQUENTIAL LOCK) ==========================
+BATCH_SUPPORTED_TOOLS = frozenset({"dalfox", "sqlmap_limited", "ffuf"})
+
+
+@router.post("/projects/{project_id}/jobs/batch")
+def create_batch_jobs(
+    project_id: str,
+    req: JobBatchCreateRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, project_id)
+    if proj.is_archived or proj.status not in EXECUTABLE_PROJECT_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Jobs cannot be queued while project status is '{proj.status}' or archived.")
+    if not proj.authorization_confirmed:
+        raise HTTPException(status_code=400, detail="Project authorization must be confirmed before executing jobs.")
+
+    tkey = req.tool_key.strip().lower()
+    if tkey not in BATCH_SUPPORTED_TOOLS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch fan-out is intended for single-URL tools ({sorted(BATCH_SUPPORTED_TOOLS)}). Use /jobs for multi-target tools.",
+        )
+
+    clean_targets = list(dict.fromkeys(str(t).strip() for t in req.targets if str(t).strip()))
+    max_cap = settings.BATCH_MAX_FFUF_TARGETS if tkey == "ffuf" else settings.BATCH_MAX_VALIDATION_TARGETS
+    if not clean_targets or len(clean_targets) > max_cap:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch target count for '{tkey}' must be between 1 and {max_cap}.",
+        )
+
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    if not any(s.is_inclusion for s in scopes):
+        raise HTTPException(status_code=400, detail="Project has no active inclusion scope entries (fail-closed).")
+
+    adapter = get_tool_registry().get(tkey)
+    cfg = dict(req.config)
+    cfg["preset"] = req.preset
+    auth_profile_id = (req.auth_profile_id or "").strip() or None
+    if auth_profile_id:
+        prof = db.query(AuthProfile).filter(AuthProfile.id == auth_profile_id, AuthProfile.project_id == proj.id).first()
+        if not prof:
+            raise HTTPException(status_code=404, detail="Specified auth_profile_id not found in this project.")
+        _decrypt_auth_profile(prof, db=db)
+
+    approval_rec: Optional[JobApproval] = None
+    server_approved = False
+    if _needs_server_approval(adapter, cfg):
+        approval_rec = _verify_server_approval(db, user, proj, tkey, clean_targets, req.approval_id)
+        server_approved = True
+
+    engine = build_scope_engine_for_project(proj, scopes, resolve_dns=False)
+    validated_entries: list[tuple[str, dict, str, str]] = []
+    from urllib.parse import urlparse as _urlparse
+    for target in clean_targets:
+        try:
+            validated = adapter.validate_config(cfg, [target], engine, explicit_approval=server_approved)
+            with tempfile.TemporaryDirectory(prefix="poleaxe_batch_preview_") as preview_dir:
+                argv = adapter.build_argv(validated, [target], preview_dir)
+            preview_cmd = adapter.format_command_preview(argv)
+        except ScopeBlockedError as exc:
+            record_audit(db, actor=user.email, action="job.scope_denied", owner_id=user.id, project_id=proj.id, result="blocked", meta={"reason": str(exc), "target": target})
+            raise HTTPException(status_code=403, detail=f"Scope Engine Blocked on '{target}': {exc}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid config for '{target}': {exc}")
+        host = (_urlparse(target if "://" in target else f"https://{target}").hostname or "").lower()
+        validated_entries.append((target, validated, preview_cmd, host))
+
+    batch_id = str(uuid.uuid4())
+    if approval_rec is not None:
+        updated_rows = (
+            db.query(JobApproval)
+            .filter(JobApproval.id == approval_rec.id, JobApproval.consumed_job_id.is_(None))
+            .update({"consumed_job_id": batch_id}, synchronize_session=False)
+        )
+        if updated_rows != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Approval record has already been consumed.")
+
+    created_jobs: list[Job] = []
+    for target, validated, preview_cmd, host in validated_entries:
+        item_cfg = dict(validated)
+        if auth_profile_id:
+            item_cfg["auth_profile_id"] = auth_profile_id
+        item_cfg["batch_id"] = batch_id
+        if host:
+            item_cfg["_batch_host"] = host
+        j = Job(
+            project_id=proj.id,
+            tool_key=tkey,
+            tool_version=adapter.adapter_version,
+            preset=req.preset,
+            status="Queued",
+            targets_json=[target],
+            config_json=item_cfg,
+            command_preview=preview_cmd,
+            explicit_approval=server_approved,
+        )
+        db.add(j)
+        created_jobs.append(j)
+
+    if proj.status in ("Draft", "Ready"):
+        proj.status = "Active"
+    db.commit()
+
+    dispatched: list[Job] = []
+    for j in created_jobs:
+        db.refresh(j)
+        try:
+            task_id = dispatch_job(j.id)
+            j.celery_task_id = task_id
+            dispatched.append(j)
+        except BrokerUnavailableError as exc:
+            j.status = "Failed"
+            j.error_message = str(exc)
+            j.ended_at = datetime.now(timezone.utc)
+    db.commit()
+
+    record_audit(
+        db,
+        actor=user.email,
+        action="job.batch_create",
+        owner_id=user.id,
+        project_id=proj.id,
+        target_ref=batch_id,
+        meta={"tool": tkey, "count": len(created_jobs), "targets": clean_targets},
+    )
+    return {
+        "batch_id": batch_id,
+        "tool_key": tkey,
+        "count": len(created_jobs),
+        "jobs": [_serialize_job(j) for j in created_jobs],
+    }
+
+
+# ========================== R5: SPLIT TELEMETRY & ORTHOGONAL TACTICAL PLAN ==========================
+@router.get("/jobs/{job_id}/telemetry")
+def get_job_telemetry(job_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws = _get_user_workspace(db, user)
+    job = (
+        db.query(Job)
+        .join(Project, Project.id == Job.project_id)
+        .filter(Job.id == job_id, Project.workspace_id == ws.id)
+        .first()
+    )
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    live_l4 = get_egress_telemetry(job.id) if job.status == "Running" else None
+    metric_ev = (
+        db.query(JobEvent)
+        .filter(JobEvent.job_id == job.id, JobEvent.event_type == "metric")
+        .order_by(desc(JobEvent.seq))
+        .first()
+    )
+    persisted: dict = {}
+    if metric_ev and metric_ev.payload:
+        try:
+            persisted = json.loads(metric_ev.payload)
+        except json.JSONDecodeError:
+            persisted = {}
+
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "tool_key": job.tool_key,
+        "l4_egress": live_l4 if live_l4 is not None else persisted.get("l4_egress", {}),
+        "l7_http": persisted.get("l7_http", {"l7_available": False, "note": "Pending completion"}),
+    }
+
+
+@router.get("/projects/{project_id}/hunt/tactical-plan")
+def get_tactical_strike_plan(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, project_id)
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    scope_engine = build_scope_engine_for_project(proj, scopes, resolve_dns=False)
+    assets = db.query(Asset).filter(Asset.project_id == proj.id).all()
+    findings = db.query(Finding).filter(Finding.project_id == proj.id).all()
+    return build_tactical_plan(
+        project_id=proj.id,
+        assets=assets,
+        findings=findings,
+        scope_engine=scope_engine,
+    )
+
+
+# ========================== R6: PROMOTE-TO-FINDING (ANTI-DUP) & CLOSED-LOOP RE-VERIFY FIX ==========================
+def _collect_host_technologies(db: Session, project_id: str, endpoint_or_asset: str) -> list[str]:
+    from urllib.parse import urlparse as _up
+    raw = (endpoint_or_asset or "").strip()
+    target_host = (_up(raw).hostname or raw.split("/", 1)[0]).lower().rstrip(".") if raw else ""
+    techs: list[str] = []
+    if not target_host:
+        return techs
+    assets = db.query(Asset).filter(Asset.project_id == project_id).all()
+    for a in assets:
+        meta = a.meta if isinstance(a.meta, dict) else {}
+        val = (a.canonical_value or "").lower()
+        ahost = (_up(val).hostname or val.split("/", 1)[0]).lower().rstrip(".") if val else ""
+        if ahost == target_host or target_host in val:
+            for t in (meta.get("technologies") or []):
+                ts = str(t).strip()
+                if ts and ts not in techs:
+                    techs.append(ts)
+    return techs
+
+
+@router.post("/projects/{project_id}/findings/promote")
+def promote_validation_to_finding(
+    project_id: str,
+    req: FindingPromoteRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    proj = _require_project(db, user, project_id)
+    dedup = hashlib.sha256(
+        f"{proj.id}|{req.title.strip().lower()}|{req.affected_asset.strip().lower()}|{req.endpoint.strip().lower()}".encode()
+    ).hexdigest()
+    existing = (
+        db.query(Finding)
+        .filter(Finding.project_id == proj.id, Finding.dedup_hash == dedup)
+        .first()
+    )
+    if existing and not req.allow_duplicate:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Duplicate finding already exists (finding_id={existing.id}). Attach evidence to the existing finding or set allow_duplicate=true.",
+        )
+
+    remediation_text = (req.remediation or "").strip()
+    if not remediation_text:
+        host_techs = _collect_host_technologies(db, proj.id, req.endpoint or req.affected_asset)
+        remediation_text = generate_context_aware_remediation(
+            cwe=req.cwe,
+            title=req.title,
+            verdict=req.verdict,
+            technologies=host_techs,
+            endpoint=req.endpoint,
+        )
+
+    f = Finding(
+        project_id=proj.id,
+        title=req.title.strip(),
+        severity=req.severity.value,
+        confidence=req.confidence.value,
+        status=req.status.value,
+        affected_asset=req.affected_asset.strip(),
+        endpoint=req.endpoint.strip(),
+        cve=req.cve,
+        cwe=req.cwe,
+        dedup_hash=dedup,
+        description=req.description,
+        impact=req.impact,
+        reproduction_steps=req.reproduction_steps,
+        remediation=remediation_text,
+        analyst_notes=req.analyst_notes,
+        references_json=req.references,
+        verification_spec_json=req.verification_spec,
+    )
+    db.add(f)
+    db.flush()
+
+    if req.evidence_id:
+        ev = db.query(Evidence).filter(Evidence.id == req.evidence_id, Evidence.project_id == proj.id).first()
+        if ev:
+            ev.finding_id = f.id
+
+    db.commit()
+    db.refresh(f)
+    record_audit(
+        db,
+        actor=user.email,
+        action="finding.promote",
+        owner_id=user.id,
+        project_id=proj.id,
+        target_ref=f.id,
+        meta={"title": f.title, "severity": f.severity, "has_verification_spec": bool(f.verification_spec_json)},
+    )
+    return _serialize_finding(f)
+
+
+@router.post("/findings/{finding_id}/reverify")
+def reverify_finding_fix(
+    finding_id: str,
+    req: FindingReverifyRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    f = db.query(Finding).filter(Finding.id == finding_id).first()
+    if not f:
+        raise HTTPException(status_code=404, detail="Finding not found.")
+    proj = _require_project(db, user, f.project_id)
+    if proj.is_archived or proj.status not in EXECUTABLE_PROJECT_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Re-verification blocked on project with status '{proj.status}'.")
+    if not proj.authorization_confirmed:
+        raise HTTPException(status_code=400, detail="Project authorization must be confirmed.")
+
+    spec = f.verification_spec_json
+    if not isinstance(spec, dict) or not spec.get("mode"):
+        raise HTTPException(
+            status_code=400,
+            detail="Finding has no deterministic verification_spec attached; manual verification is required.",
+        )
+
+    primary_hdrs = None
+    p_id = req.primary_auth_profile_id or spec.get("primary_auth_profile_id")
+    if p_id:
+        prof = db.query(AuthProfile).filter(AuthProfile.id == p_id, AuthProfile.project_id == proj.id).first()
+        if not prof:
+            raise HTTPException(status_code=404, detail="primary_auth_profile_id not found in this project.")
+        primary_hdrs = _decrypt_auth_profile(prof, db=db)
+
+    secondary_hdrs = None
+    s_id = req.secondary_auth_profile_id or spec.get("secondary_auth_profile_id")
+    if s_id:
+        sec_prof = db.query(AuthProfile).filter(AuthProfile.id == s_id, AuthProfile.project_id == proj.id).first()
+        if not sec_prof:
+            raise HTTPException(status_code=404, detail="secondary_auth_profile_id not found in this project.")
+        secondary_hdrs = _decrypt_auth_profile(sec_prof, db=db)
+
+    scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == proj.id).all()
+    engine = build_scope_engine_for_project(proj, scopes, resolve_dns=settings.SCOPE_RESOLVE_DNS)
+
+    try:
+        outcome = execute_reverify_fix(
+            scope_engine=engine,
+            verification_spec=spec,
+            primary_headers=primary_hdrs,
+            secondary_headers=secondary_hdrs,
+        )
+    except ScopeBlockedError as exc:
+        record_audit(
+            db,
+            actor=user.email,
+            action="finding.reverify_blocked",
+            owner_id=user.id,
+            project_id=proj.id,
+            target_ref=f.id,
+            result="blocked",
+            meta={"reason": str(exc)},
+        )
+        raise HTTPException(status_code=403, detail=f"Scope Engine Blocked: {exc}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Re-verification failed: {exc}")
+
+    previous_status = f.status
+    if outcome["reverify_verdict"] == "remediated":
+        f.status = "Fixed"
+    elif outcome["reverify_verdict"] == "still_vulnerable":
+        f.status = "Confirmed"
+    else:
+        f.status = "Retest Required"
+
+    saved_ev = None
+    if req.save_evidence:
+        blob = json.dumps(
+            {
+                "finding_id": f.id,
+                "previous_status": previous_status,
+                "new_status": f.status,
+                "reverify_verdict": outcome["reverify_verdict"],
+                "reason": outcome["reason"],
+                "details": outcome["details"],
+            },
+            indent=2,
+        ).encode("utf-8")
+        unique = uuid.uuid4().hex[:12]
+        key = f"projects/{proj.id}/findings/{f.id}/reverify_{int(datetime.now(timezone.utc).timestamp())}_{unique}.json"
+        sha, size = storage_service.put_bytes(key, blob, "application/json")
+        ev = Evidence(
+            project_id=proj.id,
+            finding_id=f.id,
+            title=f"Re-Verify Fix [{outcome['reverify_verdict']}] ({f.title[:50]})",
+            evidence_type="reverification",
+            filename=os.path.basename(key),
+            storage_key=key,
+            sha256=sha,
+            mime_type="application/json",
+            size_bytes=size,
+            redaction_state="sanitized",
+            source_tool="validation_lab_reverify",
+        )
+        db.add(ev)
+        db.flush()
+        saved_ev = {"id": ev.id, "sha256": ev.sha256}
+
+    db.commit()
+    db.refresh(f)
+    record_audit(
+        db,
+        actor=user.email,
+        action="finding.reverify",
+        owner_id=user.id,
+        project_id=proj.id,
+        target_ref=f.id,
+        meta={
+            "previous_status": previous_status,
+            "new_status": f.status,
+            "reverify_verdict": outcome["reverify_verdict"],
+            "evidence_sha256": saved_ev["sha256"] if saved_ev else None,
+        },
+    )
+    return {
+        "finding": _serialize_finding(f),
+        "previous_status": previous_status,
+        "reverify_verdict": outcome["reverify_verdict"],
+        "reason": outcome["reason"],
+        "saved_evidence": saved_ev,
+        "details": outcome["details"],
     }

@@ -1,7 +1,7 @@
 "use client";
 import React, { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Plus, Search, ShieldAlert } from "lucide-react";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, reverifyFindingFix } from "@/lib/api";
 import { ConfidenceBadge, SeverityBadge, StatusBadge } from "@/components/ui/Badges";
 
 const WORKFLOW_STATUSES = ["New", "Needs Review", "Confirmed", "False Positive", "Fixed", "Accepted Risk", "Retest Required"];
@@ -30,6 +30,7 @@ export default function FindingsPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [showAdd, setShowAdd] = useState(false);
   const [error, setError] = useState("");
+  const [reverifyMsg, setReverifyMsg] = useState<Record<string, string>>({});
   const [form, setForm] = useState(EMPTY_FORM);
 
   const load = async (projFilter = filterProjectId) => {
@@ -105,13 +106,13 @@ export default function FindingsPage() {
             onChange={(e) => setSearchQuery(e.target.value)}
           />
         </div>
-        <select className="px-input w-auto pr-8 text-xs py-1.5" value={filterProjectId} onChange={(e) => setFilterProjectId(e.target.value)}>
+        <select className="px-input !w-auto pr-8 text-xs py-1.5" value={filterProjectId} onChange={(e) => setFilterProjectId(e.target.value)}>
           <option value="">All Projects</option>
           {projects.map((p) => (
             <option key={p.id} value={p.id}>{p.name}</option>
           ))}
         </select>
-        <select className="px-input w-auto pr-8 text-xs py-1.5" value={filterSeverity} onChange={(e) => setFilterSeverity(e.target.value)}>
+        <select className="px-input !w-auto pr-8 text-xs py-1.5" value={filterSeverity} onChange={(e) => setFilterSeverity(e.target.value)}>
           <option value="all">All Severities</option>
           <option value="critical">Critical</option>
           <option value="high">High</option>
@@ -119,7 +120,7 @@ export default function FindingsPage() {
           <option value="low">Low</option>
           <option value="info">Info</option>
         </select>
-        <select className="px-input w-auto pr-8 text-xs py-1.5" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
+        <select className="px-input !w-auto pr-8 text-xs py-1.5" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
           <option value="all">All Statuses</option>
           {WORKFLOW_STATUSES.map((st) => (
             <option key={st} value={st}>{st}</option>
@@ -190,6 +191,23 @@ export default function FindingsPage() {
                 </div>
                 <div className="flex items-center gap-2">
                   <StatusBadge status={f.status} />
+                  {f.verification_spec && (
+                    <button
+                      type="button"
+                      className="px-btn-secondary py-1 px-2.5 text-xs"
+                      onClick={async () => {
+                        try {
+                          const out = await reverifyFindingFix(f.id, { save_evidence: true });
+                          setReverifyMsg((prev) => ({ ...prev, [f.id]: `${out.reverify_verdict} -> ${out.finding?.status}` }));
+                          await load();
+                        } catch (err: any) {
+                          setReverifyMsg((prev) => ({ ...prev, [f.id]: err?.message || "Re-verify failed" }));
+                        }
+                      }}
+                    >
+                      Re-Verify Fix
+                    </button>
+                  )}
                   <select
                     className="px-input py-1 pr-8 text-xs w-40"
                     value={f.status}
@@ -206,6 +224,7 @@ export default function FindingsPage() {
                 <span className="text-px-accent">{f.endpoint || "-"}</span>
               </div>
               {f.description && <p className="text-xs text-px-text/90">{f.description}</p>}
+              {reverifyMsg[f.id] && <div className="text-xs font-mono text-px-accent">Re-Verify: {reverifyMsg[f.id]}</div>}
               {f.remediation && (
                 <div className="text-xs p-3 rounded-lg bg-px-bg border border-px-border">
                   <span className="text-px-success font-semibold">Remediation: </span>

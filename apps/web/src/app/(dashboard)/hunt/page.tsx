@@ -26,6 +26,8 @@ import {
   listHuntCandidates,
   listIntelligenceClusters,
   runHunt,
+  getTacticalPlan,
+  TacticalPlanResponse,
 } from "@/lib/api";
 import { ConfidenceBadge, SeverityBadge, StatusBadge } from "@/components/ui/Badges";
 
@@ -33,6 +35,7 @@ const PAGE_SIZE = 25;
 
 export default function HuntWorkbenchPage() {
   const [projects, setProjects] = useState<any[]>([]);
+  const [tacticalPlan, setTacticalPlan] = useState<TacticalPlanResponse | null>(null);
   const [projectId, setProjectId] = useState<string>("");
   const [activeTab, setActiveTab] = useState<"candidates" | "clusters" | "coverage">("candidates");
 
@@ -360,6 +363,64 @@ export default function HuntWorkbenchPage() {
         </button>
       </div>
 
+      {tacticalPlan && (
+        <section className="px-card p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-semibold text-base">3-Lane Tactical Strike Plan</h2>
+              <p className="text-xs text-px-muted">Orthogonal evidence confidence, honest severity, and same-eTLD+1 chain predicates.</p>
+            </div>
+            <div className="flex flex-wrap gap-2 text-xs font-mono">
+              <span className="px-2.5 py-1 rounded bg-px-elevated border border-px-border">Low/Med Wins: {tacticalPlan.counts.verified_low_medium_wins}</span>
+              <span className="px-2.5 py-1 rounded bg-px-elevated border border-px-border">Validation Probes: {tacticalPlan.counts.targeted_validation_probes}</span>
+              <span className="px-2.5 py-1 rounded bg-px-elevated border border-px-border">Chain Candidates: {tacticalPlan.counts.verified_chain_candidates}</span>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            {(
+              [
+                ["verified_low_medium_wins", "Verified Low/Medium Wins"],
+                ["targeted_validation_probes", "Targeted Validation Probes"],
+                ["verified_chain_candidates", "Verified Chain Candidates"],
+              ] as const
+            ).map(([laneKey, laneTitle]) => {
+              const items = tacticalPlan.lanes[laneKey] || [];
+              return (
+                <div key={laneKey} className="p-3.5 rounded-lg bg-px-bg border border-px-border space-y-2.5">
+                  <div className="text-xs font-semibold text-px-accent uppercase tracking-wide">{laneTitle}</div>
+                  {items.length === 0 ? (
+                    <div className="text-xs text-px-muted">No items in this lane yet.</div>
+                  ) : (
+                    items.slice(0, 6).map((it) => {
+                      const act = it.recommended_action || ({} as any);
+                      const href = act.url
+                        ? `/validation?url=${encodeURIComponent(act.url)}&method=${encodeURIComponent(act.method || "GET")}&mode=${encodeURIComponent(act.kind || "single")}`
+                        : "/scanning";
+                      return (
+                        <div key={it.id} className="p-2.5 rounded bg-px-card border border-px-border/70 space-y-1.5">
+                          <div className="text-xs font-semibold text-px-text">{it.title}</div>
+                          <div className="flex flex-wrap gap-1.5 text-[10px] font-mono text-px-muted">
+                            <span>conf:{it.evidence_confidence}%</span>
+                            <span>•</span>
+                            <span>sev:{it.honest_severity}</span>
+                            <span>•</span>
+                            <span>{it.leverage}</span>
+                          </div>
+                          {it.evidence_facts?.[0] && <p className="text-[11px] text-px-muted line-clamp-2">{it.evidence_facts[0]}</p>}
+                          <Link href={href} className="inline-flex items-center gap-1 text-[11px] font-mono text-px-accent hover:underline">
+                            {act.label || "Open Action"} <ExternalLink className="w-3 h-3" />
+                          </Link>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Main Panel */}
       <section className="px-card p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -378,7 +439,7 @@ export default function HuntWorkbenchPage() {
               <select
                 value={severityFilter}
                 onChange={(e) => setSeverityFilter(e.target.value)}
-                className="px-input w-auto pr-8 text-xs py-1.5"
+                className="px-input !w-auto pr-8 text-xs py-1.5"
                 aria-label="Filter by severity"
               >
                 <option value="all">All Severities</option>
@@ -391,7 +452,7 @@ export default function HuntWorkbenchPage() {
               <select
                 value={riskClassFilter}
                 onChange={(e) => setRiskClassFilter(e.target.value)}
-                className="px-input w-auto pr-8 text-xs py-1.5"
+                className="px-input !w-auto pr-8 text-xs py-1.5"
                 aria-label="Filter by risk class"
               >
                 <option value="all">All Risk Classes</option>
@@ -405,7 +466,7 @@ export default function HuntWorkbenchPage() {
               <select
                 value={scopeFilter}
                 onChange={(e) => setScopeFilter(e.target.value)}
-                className="px-input w-auto pr-8 text-xs py-1.5"
+                className="px-input !w-auto pr-8 text-xs py-1.5"
                 aria-label="Filter by scope status"
               >
                 <option value="all">All Scope Status</option>
@@ -688,6 +749,8 @@ export default function HuntWorkbenchPage() {
             </div>
           )
         )}
+
+
 
         {/* Pagination Controls */}
         {totalItems > PAGE_SIZE && (

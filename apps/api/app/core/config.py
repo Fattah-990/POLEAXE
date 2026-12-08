@@ -64,6 +64,13 @@ class Settings(BaseSettings):
     ALLOW_PRIVATE_LAB: bool = False
     ALLOWED_LAB_CIDRS: str = ""
 
+    # R4 Execution Plane Concurrency, Slot Reservation & Batch Fan-Out Limits
+    WORKER_CONCURRENCY: int = 3
+    WORKER_MAX_DEEP_SLOTS: int = 2
+    WORKER_MAX_NUCLEI_SLOTS: int = 1
+    BATCH_MAX_VALIDATION_TARGETS: int = 10
+    BATCH_MAX_FFUF_TARGETS: int = 15
+
     def model_post_init(self, __context: Any) -> None:
         if not self.SECRET_KEY and self.ENVIRONMENT.lower() != "production":
             object.__setattr__(self, "SECRET_KEY", secrets.token_urlsafe(48))

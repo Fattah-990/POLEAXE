@@ -11,7 +11,6 @@ from urllib.parse import urlparse
 
 
 # Active HTTP/HTTPS tools that directly hit target scope hosts and honor HTTP_PROXY/HTTPS_PROXY.
-# Passive OSINT tools (subfinder, amass, gau) contact public intel APIs; naabu uses raw TCP/SYN.
 EGRESS_ROUTED_TOOLS = frozenset(
     {
         "httpx",
@@ -23,6 +22,10 @@ EGRESS_ROUTED_TOOLS = frozenset(
         "sqlmap_limited",
     }
 )
+
+# Passive OSINT tools routed through egress-gateway in passive_intel mode
+# (allows public OSINT APIs, blocks all RFC1918/loopback/metadata IPs & target scope hosts).
+PASSIVE_INTEL_TOOLS = frozenset({"subfinder"})
 
 
 class EgressGatewayError(RuntimeError):
@@ -48,7 +51,6 @@ def _extract_host_and_port(raw: str) -> tuple[str, int | None]:
     if "://" in val:
         parsed = urlparse(val)
         return (parsed.hostname or "").strip().rstrip("."), parsed.port
-    # Strip any trailing path
     val = val.split("/", 1)[0].strip()
     if val.startswith("[") and "]" in val:
         host_part, rest = val[1:].split("]", 1)
@@ -65,7 +67,6 @@ def _scope_value_to_regex(raw: str) -> tuple[str | None, int | None]:
     val = (raw or "").strip().lower()
     if not val:
         return None, None
-    # Check CIDR network notation
     if "/" in val and "://" not in val:
         try:
             net = ipaddress.ip_network(val, strict=False)
@@ -94,12 +95,46 @@ def build_egress_session_payload(
     validated_cfg: dict[str, Any] | None = None,
     allow_private_lab: bool = False,
     allowed_lab_cidrs: str = "",
+    mode: str = "target_scope",
 ) -> dict[str, Any]:
     include_patterns: list[str] = []
     exclude_patterns: list[str] = []
     exclude_cidrs: list[str] = []
     allowed_ports: set[int] = {80, 443}
     lab_cidrs: list[str] = []
+
+    if mode == "passive_intel":
+        # Guarantee passive OSINT tools NEVER directly touch in-scope target hosts or private/lab CIDRs
+        for s in scopes:
+            raw_val = str(getattr(s, "value", "") or "").strip()
+            entry_type = str(getattr(s, "entry_type", "") or "").strip().lower()
+            pat, _ = _scope_value_to_regex(raw_val)
+            if pat and pat not in exclude_patterns:
+                exclude_patterns.append(pat)
+            if entry_type == "domain" and raw_val and not raw_val.startswith("*."):
+                host_only, _ = _extract_host_and_port(raw_val)
+                if host_only:
+                    sub_pat = rf".+\.{re.escape(host_only)}"
+                    if sub_pat not in exclude_patterns:
+                        exclude_patterns.append(sub_pat)
+        for t in targets:
+            host, _ = _extract_host_and_port(str(t))
+            if host:
+                for p in (re.escape(host), rf".+\.{re.escape(host)}"):
+                    if p not in exclude_patterns:
+                        exclude_patterns.append(p)
+        return {
+            "job_id": job_id,
+            "project_id": project_id,
+            "scope_snapshot_id": f"project-{project_id}",
+            "include_host_patterns": [],
+            "exclude_host_patterns": exclude_patterns,
+            "exclude_cidrs": exclude_cidrs,
+            "allowed_ports": [80, 443],
+            "project_lab_cidrs": [],
+            "per_host_rate_limit_req_per_sec": 60.0,
+            "mode": "passive_intel",
+        }
 
     if allow_private_lab and allowed_lab_cidrs:
         for item in allowed_lab_cidrs.split(","):
@@ -138,7 +173,6 @@ def build_egress_session_payload(
             target_list = include_patterns if is_inc else exclude_patterns
             if pat not in target_list:
                 target_list.append(pat)
-            # ScopeEngine treats entry_type='domain' as matching both apex and subdomains
             if entry_type == "domain" and not raw_val.startswith("*."):
                 host_only, _ = _extract_host_and_port(raw_val)
                 if host_only:
@@ -146,7 +180,6 @@ def build_egress_session_payload(
                     if sub_pat not in target_list:
                         target_list.append(sub_pat)
 
-    # Targets have already passed worker-side ScopeEngine validation
     for t in targets:
         host, port = _extract_host_and_port(str(t))
         if port:
@@ -174,6 +207,7 @@ def build_egress_session_payload(
         "allowed_ports": sorted(allowed_ports),
         "project_lab_cidrs": lab_cidrs,
         "per_host_rate_limit_req_per_sec": egress_rate,
+        "mode": "target_scope",
     }
 
 
@@ -203,8 +237,14 @@ def register_egress_session(
     allow_private_lab: bool = False,
     allowed_lab_cidrs: str = "",
 ) -> dict[str, str]:
-    if (tool_key or "").strip().lower() not in EGRESS_ROUTED_TOOLS:
+    tkey = (tool_key or "").strip().lower()
+    if tkey in EGRESS_ROUTED_TOOLS:
+        mode = "target_scope"
+    elif tkey in PASSIVE_INTEL_TOOLS:
+        mode = "passive_intel"
+    else:
         return {}
+
     control_url = _egress_control_url()
     proxy_url = _egress_proxy_url()
     if not control_url or not proxy_url:
@@ -222,6 +262,7 @@ def register_egress_session(
         validated_cfg=validated_cfg,
         allow_private_lab=allow_private_lab,
         allowed_lab_cidrs=allowed_lab_cidrs,
+        mode=mode,
     )
     req = urllib.request.Request(
         f"{control_url}/internal/egress/sessions",
@@ -250,10 +291,30 @@ def register_egress_session(
     }
 
 
-def revoke_egress_session(job_id: str) -> bool:
+def get_egress_telemetry(job_id: str) -> dict[str, int] | None:
     control_url = _egress_control_url()
     if not control_url or not job_id:
-        return False
+        return None
+    req = urllib.request.Request(
+        f"{control_url}/internal/egress/sessions/{job_id}/telemetry",
+        headers=_egress_control_headers(),
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            if resp.status >= 400:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            tel = data.get("l4_telemetry")
+            return tel if isinstance(tel, dict) else None
+    except Exception:
+        return None
+
+
+def revoke_egress_session_with_telemetry(job_id: str) -> tuple[bool, dict[str, int]]:
+    control_url = _egress_control_url()
+    if not control_url or not job_id:
+        return False, {}
     req = urllib.request.Request(
         f"{control_url}/internal/egress/sessions/{job_id}",
         headers=_egress_control_headers(),
@@ -261,6 +322,20 @@ def revoke_egress_session(job_id: str) -> bool:
     )
     try:
         with urllib.request.urlopen(req, timeout=2.0) as resp:
-            return resp.status < 400
+            body = resp.read().decode("utf-8", errors="ignore")
+            tel: dict[str, int] = {}
+            if body:
+                try:
+                    parsed = json.loads(body)
+                    if isinstance(parsed.get("l4_telemetry"), dict):
+                        tel = parsed["l4_telemetry"]
+                except json.JSONDecodeError:
+                    pass
+            return resp.status < 400, tel
     except Exception:
-        return False
+        return False, {}
+
+
+def revoke_egress_session(job_id: str) -> bool:
+    ok, _ = revoke_egress_session_with_telemetry(job_id)
+    return ok

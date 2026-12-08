@@ -1,7 +1,7 @@
 "use client";
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { AlertTriangle, FolderKanban, Plus, ShieldCheck } from "lucide-react";
+import { AlertTriangle, FolderKanban, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { StatusBadge } from "@/components/ui/Badges";
 
@@ -18,6 +18,8 @@ export default function ProjectsPage() {
     description: "",
   });
   const [error, setError] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const load = () => apiFetch("/projects").then(setProjects).catch((e) => setError(e.message));
   useEffect(() => {
@@ -42,6 +44,20 @@ export default function ProjectsPage() {
       load();
     } catch (err: any) {
       setError(err.message);
+    }
+  };
+
+  const handleDelete = async (p: any) => {
+    setError("");
+    setDeletingId(p.id);
+    try {
+      await apiFetch(`/projects/${p.id}`, { method: "DELETE" });
+      setProjects((prev) => prev.filter((item) => item.id !== p.id));
+      setConfirmDeleteId(null);
+    } catch (err: any) {
+      setError(err?.message || "Failed to delete project");
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -107,6 +123,12 @@ export default function ProjectsPage() {
         </form>
       )}
 
+      {error && !showCreate && (
+        <div className="p-3 rounded-lg bg-px-danger/15 border border-px-danger/40 text-xs text-px-danger">
+          {error}
+        </div>
+      )}
+
       {projects.length === 0 ? (
         <div className="px-card p-12 text-center space-y-2">
           <FolderKanban className="w-10 h-10 text-px-muted mx-auto" />
@@ -116,10 +138,10 @@ export default function ProjectsPage() {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {projects.map((p) => (
-            <Link key={p.id} href={`/projects/${p.id}`} className="px-card p-5 hover:border-px-accent/60 transition flex flex-col justify-between gap-4">
-              <div className="space-y-2">
+            <div key={p.id} className="px-card p-5 hover:border-px-accent/60 transition flex flex-col justify-between gap-4">
+              <Link href={`/projects/${p.id}`} className="space-y-2 block">
                 <div className="flex items-start justify-between gap-2">
-                  <h3 className="font-semibold text-base text-px-text">{p.name}</h3>
+                  <h3 className="font-semibold text-base text-px-text hover:text-px-accent transition">{p.name}</h3>
                   <StatusBadge status={p.status} />
                 </div>
                 <div className="text-xs text-px-muted">{p.target_organization || "Unspecified Org"} • {p.assessment_type}</div>
@@ -128,12 +150,48 @@ export default function ProjectsPage() {
                     <ShieldCheck className="w-3.5 h-3.5" /> Auth: {p.authorization_ref}
                   </div>
                 )}
-              </div>
-              <div className="pt-3 border-t border-px-border flex items-center justify-between text-[11px] text-px-muted">
-                <span>{p.authorization_confirmed ? "Authorization Confirmed" : "Authorization Pending"}</span>
-                <span className="text-px-accent font-medium">Open Workspace →</span>
-              </div>
-            </Link>
+              </Link>
+              {confirmDeleteId === p.id ? (
+                <div className="pt-3 border-t border-px-border flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-px-danger font-medium">Delete project &amp; all data?</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={deletingId === p.id}
+                      onClick={() => handleDelete(p)}
+                      className="px-btn-danger py-1 px-2.5 text-xs"
+                    >
+                      {deletingId === p.id ? "Deleting..." : "Confirm Delete"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingId === p.id}
+                      onClick={() => setConfirmDeleteId(null)}
+                      className="px-btn-secondary py-1 px-2.5 text-xs"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="pt-3 border-t border-px-border flex items-center justify-between gap-2 text-[11px] text-px-muted">
+                  <span>{p.authorization_confirmed ? "Authorization Confirmed" : "Authorization Pending"}</span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(p.id)}
+                      className="inline-flex items-center gap-1 text-px-muted hover:text-px-danger transition"
+                      title="Delete project"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Delete
+                    </button>
+                    <Link href={`/projects/${p.id}`} className="text-px-accent font-medium hover:underline">
+                      Open Workspace →
+                    </Link>
+                  </div>
+                </div>
+              )}
+            </div>
           ))}
         </div>
       )}

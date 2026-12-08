@@ -222,6 +222,7 @@ class DifferentialAuthReplayRequest(BaseModel):
     body: str = ""
     timeout_seconds: int = Field(default=10, ge=1, le=20)
     confirm_state_changing: bool = False
+    run_negative_control: bool = False
     save_as_evidence: bool = False
     finding_id: Optional[str] = None
     evidence_title: str = ""
@@ -235,3 +236,43 @@ class ReportCreateRequest(BaseModel):
     executive_summary: str = ""
     methodology_notes: str = ""
     selected_finding_ids: List[str] = Field(default_factory=list)
+
+
+class JobBatchCreateRequest(BaseModel):
+    tool_key: str
+    targets: List[str] = Field(min_length=1)
+    preset: str = "safe"
+    config: Dict[str, Any] = Field(default_factory=dict)
+    explicit_approval: bool = False
+    approval_id: Optional[str] = None
+    auth_profile_id: Optional[str] = None
+
+
+class ReconProviderVaultUpdate(BaseModel):
+    providers: Dict[str, List[str]] = Field(default_factory=dict)
+
+class FindingPromoteRequest(BaseModel):
+    title: str = Field(min_length=3, max_length=300)
+    severity: FindingSeverity = FindingSeverity.MEDIUM
+    confidence: FindingConfidence = FindingConfidence.HIGH
+    status: FindingStatus = FindingStatus.CONFIRMED
+    affected_asset: str = ""
+    endpoint: str = ""
+    cve: Optional[str] = None
+    cwe: Optional[str] = None
+    verdict: str = ""
+    description: str = ""
+    impact: str = ""
+    reproduction_steps: str = ""
+    remediation: str = ""
+    analyst_notes: str = ""
+    references: List[str] = Field(default_factory=list)
+    verification_spec: Optional[Dict[str, Any]] = None
+    evidence_id: Optional[str] = None
+    allow_duplicate: bool = False
+
+
+class FindingReverifyRequest(BaseModel):
+    primary_auth_profile_id: Optional[str] = None
+    secondary_auth_profile_id: Optional[str] = None
+    save_evidence: bool = True

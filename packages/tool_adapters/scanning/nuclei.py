@@ -1,9 +1,11 @@
 from __future__ import annotations
+
 import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+
 from packages.scope_engine.engine import ScopeEngine
 from packages.tool_adapters.base import (
     ExecutionContext,
@@ -32,16 +34,71 @@ APPROVAL_REQUIRED_TAGS = {
 }
 BLOCKED_TAGS = PERMANENTLY_BLOCKED_TAGS | APPROVAL_REQUIRED_TAGS
 
+PROXY_ONLY_TECHS = frozenset({"nginx", "apache", "iis", "cloudflare", "aws", "amazon s3"})
+
+TECH_TO_NUCLEI_TAGS: Dict[str, List[str]] = {
+    "nginx": ["nginx"],
+    "apache": ["apache"],
+    "iis": ["iis"],
+    "tomcat": ["tomcat"],
+    "spring": ["spring", "springboot"],
+    "spring-boot": ["spring", "springboot"],
+    "nextjs": ["nextjs"],
+    "next.js": ["nextjs"],
+    "wordpress": ["wordpress", "wp-plugin"],
+    "drupal": ["drupal"],
+    "php": ["php"],
+    "laravel": ["laravel"],
+    "django": ["django"],
+    "rails": ["rails"],
+    "nodejs": ["nodejs"],
+    "express": ["nodejs"],
+    "graphql": ["graphql"],
+    "jenkins": ["jenkins"],
+    "gitlab": ["gitlab"],
+    "jira": ["jira"],
+    "grafana": ["grafana"],
+    "kibana": ["kibana"],
+    "kubernetes": ["k8s", "kubernetes"],
+    "aws": ["aws", "s3"],
+    "amazon s3": ["aws", "s3"],
+}
+
+
+def resolve_tech_tags(detected_technologies: Any) -> Tuple[List[str], bool]:
+    if not detected_technologies:
+        return [], False
+    if isinstance(detected_technologies, str):
+        items = [x.strip().lower() for x in detected_technologies.split(",") if x.strip()]
+    else:
+        items = [str(x).strip().lower() for x in detected_technologies if str(x).strip()]
+
+    matched: List[str] = []
+    has_app_framework = False
+    for tech in items:
+        for key, mapped_tags in TECH_TO_NUCLEI_TAGS.items():
+            if key == tech or key in tech:
+                if key not in PROXY_ONLY_TECHS:
+                    has_app_framework = True
+                for t in mapped_tags:
+                    if t not in matched and t not in PERMANENTLY_BLOCKED_TAGS and t not in APPROVAL_REQUIRED_TAGS:
+                        matched.append(t)
+    return matched, has_app_framework
+
 
 class NucleiAdapter(ToolAdapter):
     tool_key = "nuclei"
     name = "Nuclei"
     category = "scanning"
     binary_name = "nuclei"
-    adapter_version = "1.0.5"
+    adapter_version = "1.0.7"
     risk_class = "medium"
     requires_explicit_approval = False
-    description = "Curated template-based vulnerability scanner with pinned templates, RoE headers, Interactsh disabled (-ni), redirect blocking (-dr), and strict tag exclusions."
+    description = (
+        "Curated template-based vulnerability scanner with 2-tier universal+tech targeting "
+        "(preserves backend CVE coverage behind reverse proxies), Low/Medium Goldmine preset, "
+        "Interactsh disabled (-ni) by default, and strict tag exclusions."
+    )
     official_source = "https://github.com/projectdiscovery/nuclei"
     license = "MIT"
     default_preset = "safe-web-check"
@@ -52,10 +109,20 @@ class NucleiAdapter(ToolAdapter):
                 "label": "Safe Web Hygiene & Misconfig",
                 "impact": "Low-impact checks for headers, TLS, exposed panels, and misconfigurations (10 req/s).",
                 "severities": ["info", "low", "medium"],
-                "tags": ["misconfig", "exposure", "tech", "ssl"],
+                "tags": ["misconfig", "exposure", "panel", "tech", "ssl"],
                 "rate_limit": 10,
                 "concurrency": 5,
                 "timeout_seconds": 300,
+            },
+            "low-medium-goldmine": {
+                "label": "Low/Medium Goldmine (Anti-Tunnel-Vision)",
+                "impact": "Curated high-signal Low & Medium checks: exposures, misconfigs, panels, CORS, redirects, swagger, backups & tokens (15 req/s).",
+                "severities": ["low", "medium"],
+                "tags": ["exposure", "misconfig", "panel", "exposed-panels", "cors", "redirect", "swagger", "backup", "token"],
+                "rate_limit": 15,
+                "concurrency": 10,
+                "follow_host_redirects": True,
+                "timeout_seconds": 480,
             },
             "cve-focused": {
                 "label": "Curated CVE Detection",
@@ -71,7 +138,7 @@ class NucleiAdapter(ToolAdapter):
                 "label": "Bug Bounty High-Signal Triage (Recommended)",
                 "impact": "Targeted panels, exposures, misconfigs & CVEs with same-host redirects (25 req/s).",
                 "severities": ["low", "medium", "high", "critical"],
-                "tags": ["exposed-panels", "misconfig", "exposure", "cve"],
+                "tags": ["panel", "exposed-panels", "misconfig", "exposure", "cve"],
                 "rate_limit": 25,
                 "concurrency": 15,
                 "follow_host_redirects": True,
@@ -94,6 +161,18 @@ class NucleiAdapter(ToolAdapter):
                     "label": "Template Tags (comma-separated, e.g. cve,misconfig,exposure)",
                     "type": "tags",
                     "default": ["misconfig", "exposure"],
+                },
+                {
+                    "name": "detected_technologies",
+                    "label": "Detected Stack / Technologies (Optional 2-Tier Precision, e.g. spring,nextjs,wordpress)",
+                    "type": "tags",
+                    "default": [],
+                },
+                {
+                    "name": "narrow_cve_to_tech",
+                    "label": "Narrow Broad 'cve' Tag to Detected App Stack (Faster, skips unrelated CVEs)",
+                    "type": "boolean",
+                    "default": False,
                 },
                 {"name": "rate_limit", "label": "Rate Limit (req/sec)", "type": "number", "min": 1, "max": 50, "default": 10},
                 {"name": "concurrency", "label": "Concurrency", "type": "number", "min": 1, "max": 20, "default": 5},
@@ -146,6 +225,18 @@ class NucleiAdapter(ToolAdapter):
                     f"Tag '{tag}' requires explicit operator approval before execution."
                 )
 
+        tech_tags, has_app_framework = resolve_tech_tags(config.get("detected_technologies"))
+        narrow_cve_to_tech = bool(config.get("narrow_cve_to_tech", False))
+        tier2_cve_narrowed = False
+        merged_tags = list(tags)
+        if tech_tags:
+            if "cve" in merged_tags and (narrow_cve_to_tech or has_app_framework):
+                merged_tags = [t for t in merged_tags if t != "cve"]
+                tier2_cve_narrowed = True
+            for tt in tech_tags:
+                if tt not in merged_tags:
+                    merged_tags.append(tt)
+
         enable_oob = bool(config.get("enable_oob", False))
         if enable_oob and not explicit_approval:
             raise ValueError("Enabling OOB / Interactsh requires explicit operator approval.")
@@ -171,7 +262,9 @@ class NucleiAdapter(ToolAdapter):
 
         return {
             "severities": severities,
-            "tags": tags,
+            "tags": merged_tags,
+            "tech_tags_added": tech_tags,
+            "tier2_cve_narrowed": tier2_cve_narrowed,
             "rate_limit": rate_limit,
             "concurrency": concurrency,
             "follow_host_redirects": follow_host_redirects,
@@ -238,6 +331,8 @@ class NucleiAdapter(ToolAdapter):
 
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:
         findings: List[NormalizedFinding] = []
+        seen_keys = set()
+
         for line in result.stdout.splitlines():
             line = line.strip()
             if not line:
@@ -246,6 +341,14 @@ class NucleiAdapter(ToolAdapter):
                 item = json.loads(line)
             except json.JSONDecodeError:
                 continue
+
+            tpl_id = str(item.get("template-id") or "")
+            matched_at = str(item.get("matched-at") or item.get("url") or "")
+            matcher_name = str(item.get("matcher-name") or "")
+            dedup_key = (tpl_id, matched_at, matcher_name)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
 
             info = item.get("info", {}) or {}
             classification = info.get("classification", {}) or {}
@@ -264,21 +367,21 @@ class NucleiAdapter(ToolAdapter):
 
             findings.append(
                 NormalizedFinding(
-                    title=info.get("name") or item.get("template-id", "Nuclei Detection"),
+                    title=info.get("name") or tpl_id or "Nuclei Detection",
                     severity=severity,
                     confidence="medium",
-                    affected_asset=item.get("host") or item.get("matched-at", ""),
-                    endpoint=item.get("matched-at") or item.get("url", ""),
-                    description=info.get("description") or f"Detected by Nuclei template {item.get('template-id')}.",
+                    affected_asset=item.get("host") or matched_at,
+                    endpoint=matched_at,
+                    description=info.get("description") or f"Detected by Nuclei template {tpl_id}.",
                     impact="Requires analyst verification in Controlled Validation Lab to confirm exploitability.",
                     remediation=info.get("remediation") or "Review affected endpoint configuration and apply vendor security patch.",
                     cve=cve_str,
                     cwe=cwe_str,
                     references=refs[:10],
                     raw_evidence=json.dumps({
-                        "template_id": item.get("template-id"),
-                        "matcher_name": item.get("matcher-name"),
-                        "matched_at": item.get("matched-at"),
+                        "template_id": tpl_id,
+                        "matcher_name": matcher_name or None,
+                        "matched_at": matched_at,
                         "extracted_results": item.get("extracted-results"),
                     }, indent=2),
                     source_tool="nuclei",

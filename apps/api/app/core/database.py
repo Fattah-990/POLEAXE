@@ -48,6 +48,16 @@ def ensure_v107_schema_upgrades(db_engine=engine) -> None:
                     )
 
 
+        if "findings" in tables:
+            finding_cols = {c["name"] for c in insp.get_columns("findings")}
+            if "verification_spec_json" not in finding_cols:
+                conn.execute(text("ALTER TABLE findings ADD COLUMN verification_spec_json JSON"))
+
+    if "users" in tables and "recon_provider_configs" not in tables:
+        from app.models.models import ReconProviderConfig
+        ReconProviderConfig.__table__.create(bind=db_engine, checkfirst=True)
+
+
 def get_db():
     db = SessionLocal()
     try:

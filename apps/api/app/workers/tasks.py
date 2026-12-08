@@ -1,20 +1,26 @@
 """
-POLEAXE Execution Plane Task Runner (Blueprint Section 8.6 & Lampiran A)
+POLEAXE Execution Plane Task Runner (v1.0.7 R3/R4/R5 Hardened)
 - Worker-side SECOND scope validation (fail-closed) before spawning any subprocess
-- Streams redacted logs into job_events table for live SSE delivery
-- Stores raw output artifact with SHA-256 hash
-- Parses and deduplicates discovered Assets & Findings into PostgreSQL
+- R3: Encrypted per-operator Subfinder Provider Vault (0600 YAML in work_dir, deleted in finally, redacted)
+      + egress passive_intel mode
+- R4: Redis Priority Routing (fast_recon=0, validation=5, deep_scan=8), crash-safe Redis ZSET slot lease
+      (non-blocking deferral so fast_recon never starves), and per-host sequential lock for batch fan-out
+- R5: Honest Split Telemetry (L4 from egress-gateway + L7 only from tools exposing decrypted status codes)
 """
 from __future__ import annotations
+
+import contextlib
 import hashlib
+import json
 import os
 import shutil
 import threading
 import time
 from datetime import datetime, timezone
-from typing import List
+from typing import Any, List
+from urllib.parse import urlparse
 
-import contextlib
+import yaml
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -29,21 +35,132 @@ from app.models.models import (
     Job,
     JobEvent,
     Project,
+    ReconProviderConfig,
     ScopeEntry,
 )
 from app.services.audit import record_audit
-from app.services.egress_client import register_egress_session, revoke_egress_session
+from app.services.egress_client import (
+    register_egress_session,
+    revoke_egress_session_with_telemetry,
+)
 from app.services.notifier import send_job_alert
 from app.services.storage import storage_service
-from app.vault.auth_vault import decrypt_auth_profile_record
+from app.vault.auth_vault import decrypt_auth_profile_record, decrypt_recon_providers
 from app.workers.celery_app import celery_app
 from packages.scope_engine.engine import ScopeBlockedError, ScopeEngine, ScopeRule
 from packages.tool_adapters.base import ExecutionContext, redact_sensitive
 from packages.tool_adapters.registry import get_tool_registry
 
+try:
+    import redis as _redis_lib
+except ImportError:
+    _redis_lib = None
+
 
 class BrokerUnavailableError(RuntimeError):
     """Raised when the Celery/Redis execution broker is unreachable (fail-closed)."""
+
+
+# R4 Priority Classes (lower number = higher Redis priority bucket)
+FAST_RECON_TOOLS = frozenset({"subfinder", "dnsx", "httpx", "httpx_probe", "naabu", "gau"})
+VALIDATION_TOOLS = frozenset({"dalfox", "sqlmap_limited", "ffuf"})
+DEEP_SCAN_TOOLS = frozenset({"nuclei", "katana", "amass"})
+
+# Atomic Lua scripts for crash-safe Redis ZSET slot reservation & owner-checked host lock
+_LUA_ACQUIRE_SLOT = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local expiry = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+local ttl = tonumber(ARGV[5])
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
+if redis.call('ZSCORE', key, member) then
+    redis.call('ZADD', key, expiry, member)
+    redis.call('EXPIRE', key, ttl)
+    return 1
+end
+if redis.call('ZCARD', key) < limit then
+    redis.call('ZADD', key, expiry, member)
+    redis.call('EXPIRE', key, ttl)
+    return 1
+end
+return 0
+"""
+
+_LUA_RELEASE_HOST_LOCK = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+def tool_priority_for_key(tool_key: str) -> int:
+    t = (tool_key or "").strip().lower()
+    if t in FAST_RECON_TOOLS:
+        return 0
+    if t in VALIDATION_TOOLS:
+        return 5
+    return 8
+
+
+def _get_redis_client():
+    if _redis_lib is None or not settings.REDIS_URL:
+        return None
+    try:
+        client = _redis_lib.Redis.from_url(settings.REDIS_URL, socket_connect_timeout=1.5, socket_timeout=1.5)
+        client.ping()
+        return client
+    except Exception:
+        return None
+
+
+class _WorkerSlotCoordinator:
+    """Crash-safe Redis ZSET slot lease & per-host sequential lock (non-blocking)."""
+
+    def __init__(self, redis_client=None) -> None:
+        self.r = redis_client
+
+    def acquire_slot(self, bucket: str, job_id: str, limit: int, lease_sec: int = 900) -> bool:
+        if self.r is None or limit <= 0:
+            return True
+        now = time.time()
+        expiry = now + max(60, lease_sec)
+        try:
+            res = self.r.eval(
+                _LUA_ACQUIRE_SLOT,
+                1,
+                f"poleaxe:slots:{bucket}",
+                str(now),
+                str(expiry),
+                str(limit),
+                job_id,
+                str(max(120, lease_sec + 60)),
+            )
+            return int(res or 0) == 1
+        except Exception:
+            return True
+
+    def release_slot(self, bucket: str, job_id: str) -> None:
+        if self.r is None:
+            return
+        with contextlib.suppress(Exception):
+            self.r.zrem(f"poleaxe:slots:{bucket}", job_id)
+
+    def acquire_host_lock(self, host: str, job_id: str, lease_sec: int = 600) -> bool:
+        if self.r is None or not host:
+            return True
+        try:
+            return bool(self.r.set(f"poleaxe:hostlock:{host.lower()}", job_id, nx=True, ex=max(60, lease_sec)))
+        except Exception:
+            return True
+
+    def release_host_lock(self, host: str, job_id: str) -> None:
+        if self.r is None or not host:
+            return
+        with contextlib.suppress(Exception):
+            self.r.eval(_LUA_RELEASE_HOST_LOCK, 1, f"poleaxe:hostlock:{host.lower()}", job_id)
 
 
 def build_scope_engine_for_project(project: Project, scopes: List[ScopeEntry], resolve_dns: bool) -> ScopeEngine:
@@ -110,6 +227,7 @@ def _append_event(db: Session, job_id: str, seq: int, event_type: str, payload: 
 CHUNKABLE_TOOL_SIZES: dict[str, int] = {
     "httpx": 50,
     "httpx_probe": 50,
+    "dnsx": 100,
     "naabu": 30,
     "nuclei": 10,
     "katana": 20,
@@ -130,6 +248,67 @@ def _chunk_targets(tool_key: str, targets: list[str]) -> list[list[str]]:
     if len(targets) <= chunk_size:
         return [list(targets)]
     return [list(targets[i : i + chunk_size]) for i in range(0, len(targets), chunk_size)]
+
+
+def _extract_l7_http_telemetry(tool_key: str, parsed: dict) -> dict[str, Any]:
+    """
+    Honest L7 Telemetry (R5):
+    Only counts HTTP status codes directly observed in decrypted scanner output.
+    For scanners running over encrypted HTTPS tunnels without raw status output, returns l7_available=False.
+    """
+    tkey = (tool_key or "").strip().lower()
+    if tkey in ("httpx", "httpx_probe", "ffuf"):
+        counts = {"2xx": 0, "3xx": 0, "401": 0, "403": 0, "404": 0, "429": 0, "5xx": 0, "total_observed": 0}
+        for na in parsed.get("assets", []):
+            meta = getattr(na, "metadata", None) or {}
+            sc = meta.get("status_code") or meta.get("status")
+            if not isinstance(sc, int):
+                continue
+            counts["total_observed"] += 1
+            if 200 <= sc < 300:
+                counts["2xx"] += 1
+            elif 300 <= sc < 400:
+                counts["3xx"] += 1
+            elif sc == 401:
+                counts["401"] += 1
+            elif sc == 403:
+                counts["403"] += 1
+            elif sc == 404:
+                counts["404"] += 1
+            elif sc == 429:
+                counts["429"] += 1
+            elif 500 <= sc < 600:
+                counts["5xx"] += 1
+        return {"l7_available": True, "source": tkey, "status_counts": counts}
+    return {
+        "l7_available": False,
+        "source": tkey,
+        "note": "N/A (HTTPS tunnel — raw per-request L7 status not emitted by scanner)",
+    }
+
+
+def _merge_l7_telemetry(acc: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
+    if not delta.get("l7_available"):
+        return acc if acc.get("l7_available") else delta
+    if not acc.get("l7_available"):
+        return delta
+    merged_counts = dict(acc["status_counts"])
+    for k, v in delta["status_counts"].items():
+        merged_counts[k] = merged_counts.get(k, 0) + v
+    return {"l7_available": True, "source": acc["source"], "status_counts": merged_counts}
+
+
+def _write_ephemeral_provider_yaml(work_dir: str, providers: dict[str, list[str]]) -> str:
+    os.makedirs(work_dir, exist_ok=True)
+    pc_path = os.path.join(work_dir, "provider-config.yaml")
+    fd = os.open(pc_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        payload = yaml.safe_dump(providers, sort_keys=True, default_flow_style=False).encode("utf-8")
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    os.chmod(pc_path, 0o600)
+    return pc_path
 
 
 def _ingest_parsed_results(
@@ -251,6 +430,7 @@ def run_job_sync(job_id: str) -> None:
     job = None
     project = None
     batcher: _EventBatcher | None = None
+    provider_yaml_path: str | None = None
     try:
         job = db.query(Job).filter(Job.id == job_id).first()
         if not job:
@@ -269,14 +449,14 @@ def run_job_sync(job_id: str) -> None:
 
         scopes = db.query(ScopeEntry).filter(ScopeEntry.project_id == project.id).all()
         # WORKER-SIDE SECOND SCOPE VALIDATION (Blueprint Section 10.1 & Lampiran A)
-        is_passive_osint = (
-            job.tool_key in ("subfinder", "gau")
+        is_passive_or_dns = (
+            job.tool_key in ("subfinder", "gau", "dnsx")
             or (job.tool_key == "amass" and (job.config_json or {}).get("passive", True) is True)
         )
         scope_engine = build_scope_engine_for_project(
             project,
             scopes,
-            resolve_dns=False if is_passive_osint else settings.SCOPE_RESOLVE_DNS,
+            resolve_dns=False if is_passive_or_dns else settings.SCOPE_RESOLVE_DNS,
         )
         registry = get_tool_registry()
         adapter = registry.get(job.tool_key)
@@ -287,6 +467,9 @@ def run_job_sync(job_id: str) -> None:
         vault_secret_values: list[str] = []
         try:
             runtime_cfg = dict(job.config_json or {})
+            operator_user_id = str(runtime_cfg.pop("_operator_user_id", "") or "").strip()
+            runtime_cfg.pop("_batch_host", None)
+            runtime_cfg.pop("batch_id", None)
             auth_profile_id = str(runtime_cfg.pop("auth_profile_id", "") or "").strip()
             if auth_profile_id:
                 prof = (
@@ -323,6 +506,32 @@ def run_job_sync(job_id: str) -> None:
                 scope_engine=scope_engine,
                 explicit_approval=job.explicit_approval,
             )
+
+            # R3: Inject ephemeral 0600 provider-config.yaml for Subfinder from operator's encrypted vault
+            if job.tool_key == "subfinder" and operator_user_id:
+                rec = (
+                    db.query(ReconProviderConfig)
+                    .filter(ReconProviderConfig.user_id == operator_user_id)
+                    .first()
+                )
+                if rec is not None:
+                    providers = decrypt_recon_providers(rec, settings.POLEAXE_VAULT_KEY or settings.SECRET_KEY)
+                    if providers:
+                        for key_list in providers.values():
+                            for kv in key_list:
+                                if len(kv) >= 4:
+                                    vault_secret_values.append(kv)
+                        batcher.extra_secrets = list(vault_secret_values)
+                        provider_yaml_path = _write_ephemeral_provider_yaml(work_dir, providers)
+                        validated_cfg["_provider_config_path"] = provider_yaml_path
+                        batcher.add(
+                            seq,
+                            "system",
+                            f"Encrypted Recon Provider Vault loaded ({len(providers)} provider(s)) into ephemeral 0600 config (redacted).",
+                            force_flush=True,
+                        )
+                        seq += 1
+
             argv = adapter.build_argv(validated_cfg, job.targets_json or [], work_dir)
         except (ScopeBlockedError, ValueError) as exc:
             job.status = "Blocked"
@@ -380,10 +589,11 @@ def run_job_sync(job_id: str) -> None:
             allowed_lab_cidrs=str(getattr(settings, "ALLOWED_LAB_CIDRS", "") or ""),
         )
         if egress_env:
+            mode_note = "passive_intel (public OSINT only, SSRF/target-host blocked)" if job.tool_key == "subfinder" else "target_scope (DNS pinning & SSRF guard active)"
             batcher.add(
                 seq,
                 "system",
-                "Egress Gateway session registered (fail-closed DNS pinning & SSRF guard active).",
+                f"Egress Gateway session registered ({mode_note}).",
                 force_flush=True,
             )
             seq += 1
@@ -415,6 +625,8 @@ def run_job_sync(job_id: str) -> None:
         binary_missing = False
         last_exit_code = 0
         last_stderr = ""
+        l4_telemetry: dict[str, int] = {}
+        l7_telemetry: dict[str, Any] = _extract_l7_http_telemetry(job.tool_key, {})
 
         try:
             for idx, chunk_targets in enumerate(chunks, 1):
@@ -463,6 +675,7 @@ def run_job_sync(job_id: str) -> None:
                     stderr_parts.append(header + chunk_res.stderr)
 
                 parsed = adapter.parse_and_normalize(chunk_res, chunk_dir)
+                l7_telemetry = _merge_l7_telemetry(l7_telemetry, _extract_l7_http_telemetry(job.tool_key, parsed))
                 c_assets, c_findings, c_summaries = _ingest_parsed_results(
                     db, project, job, adapter, classify_engine, parsed
                 )
@@ -504,7 +717,18 @@ def run_job_sync(job_id: str) -> None:
                     seq += 1
         finally:
             if egress_env:
-                revoke_egress_session(job.id)
+                _, l4_telemetry = revoke_egress_session_with_telemetry(job.id)
+            if provider_yaml_path and os.path.exists(provider_yaml_path):
+                with contextlib.suppress(Exception):
+                    os.unlink(provider_yaml_path)
+
+        # R5: Persist structured split L4 + L7 telemetry event
+        telemetry_payload = {
+            "l4_egress": l4_telemetry if egress_env else {"note": "Not egress-proxied (DNS/TCP/Passive local)"},
+            "l7_http": l7_telemetry,
+        }
+        batcher.add(seq, "metric", json.dumps(telemetry_payload, sort_keys=True), force_flush=True)
+        seq += 1
 
         batcher.flush()
         combined_stdout = redact_sensitive("\n".join(stdout_parts), vault_secret_values)
@@ -582,6 +806,7 @@ def run_job_sync(job_id: str) -> None:
                 "timed_out_batches": timed_out_chunks,
                 "assets_added": assets_added,
                 "findings_added": findings_added,
+                "l4_egress": l4_telemetry,
             },
         )
         send_job_alert(
@@ -614,24 +839,115 @@ def run_job_sync(job_id: str) -> None:
                     meta={"error": redact_sensitive(str(exc))[:300]},
                 )
     finally:
+        if provider_yaml_path and os.path.exists(provider_yaml_path):
+            with contextlib.suppress(Exception):
+                os.unlink(provider_yaml_path)
         shutil.rmtree(work_dir, ignore_errors=True)
         db.close()
 
 
 @celery_app.task(name="poleaxe.execute_job", bind=True)
 def execute_job_task(self, job_id: str) -> None:
-    run_job_sync(job_id)
+    """
+    R4 Non-Blocking Slot & Per-Host Lock Coordinator:
+    - fast_recon runs immediately on reserved worker concurrency slot.
+    - deep_scan/validation acquire crash-safe Redis ZSET lease; if busy, release worker via retry(countdown=5)
+      so fast_recon is NEVER starved.
+    - Batch child jobs targeting the same host execute sequentially via per-host Redis lock.
+    """
+    db = SessionLocal()
+    tool_key = ""
+    batch_host = ""
+    job_status = ""
+    created_at = None
+    lease_sec = 900
+    try:
+        j = db.query(Job).filter(Job.id == job_id).first()
+        if not j:
+            return
+        tool_key = (j.tool_key or "").strip().lower()
+        job_status = j.status
+        created_at = j.created_at
+        cfg = j.config_json or {}
+        batch_host = str(cfg.get("_batch_host") or "").strip().lower()
+        lease_sec = int(cfg.get("timeout_seconds") or 600) + 120
+    finally:
+        db.close()
+
+    if job_status in ("Cancelled", "Blocked", "Completed", "Failed"):
+        return
+
+    coord = _WorkerSlotCoordinator(_get_redis_client())
+    acquired_deep = False
+    acquired_nuclei = False
+    acquired_host = False
+
+    def _can_defer() -> bool:
+        if created_at is None:
+            return True
+        c_dt = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - c_dt).total_seconds() < 1800
+
+    try:
+        if tool_key not in FAST_RECON_TOOLS:
+            if not coord.acquire_slot("deep", job_id, settings.WORKER_MAX_DEEP_SLOTS, lease_sec=lease_sec):
+                if _can_defer():
+                    raise self.retry(countdown=5, max_retries=None)
+            else:
+                acquired_deep = True
+
+        if tool_key == "nuclei":
+            if not coord.acquire_slot("nuclei", job_id, settings.WORKER_MAX_NUCLEI_SLOTS, lease_sec=lease_sec):
+                if acquired_deep:
+                    coord.release_slot("deep", job_id)
+                    acquired_deep = False
+                if _can_defer():
+                    raise self.retry(countdown=5, max_retries=None)
+            else:
+                acquired_nuclei = True
+
+        if batch_host:
+            if not coord.acquire_host_lock(batch_host, job_id, lease_sec=lease_sec):
+                if acquired_nuclei:
+                    coord.release_slot("nuclei", job_id)
+                    acquired_nuclei = False
+                if acquired_deep:
+                    coord.release_slot("deep", job_id)
+                    acquired_deep = False
+                if _can_defer():
+                    raise self.retry(countdown=5, max_retries=None)
+            else:
+                acquired_host = True
+
+        run_job_sync(job_id)
+    finally:
+        if acquired_host:
+            coord.release_host_lock(batch_host, job_id)
+        if acquired_nuclei:
+            coord.release_slot("nuclei", job_id)
+        if acquired_deep:
+            coord.release_slot("deep", job_id)
 
 
 def dispatch_job(job_id: str) -> str:
     """
-    Dispatch job to isolated Celery execution worker (F-08).
-    Fail-closed when broker is unreachable: NEVER silently fall back to running tools inside API container.
+    Dispatch job to isolated Celery execution worker with Redis priority routing (R4).
+    Preserves single-argument contract for full backwards compatibility.
+    Fail-closed when broker is unreachable.
     """
     mode = settings.EXECUTION_MODE.lower().strip()
     if mode == "celery":
+        prio = 5
+        with contextlib.suppress(Exception):
+            db = SessionLocal()
+            try:
+                row = db.query(Job.tool_key).filter(Job.id == job_id).first()
+                if row and row[0]:
+                    prio = tool_priority_for_key(row[0])
+            finally:
+                db.close()
         try:
-            async_res = execute_job_task.delay(job_id)
+            async_res = execute_job_task.apply_async(args=[job_id], priority=prio)
             return str(async_res.id)
         except Exception as exc:
             raise BrokerUnavailableError(

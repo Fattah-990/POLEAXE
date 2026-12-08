@@ -249,3 +249,56 @@ def decrypt_auth_profile_record(profile, secret_seed: str) -> dict[str, str]:
     if not isinstance(parsed, dict):
         raise ValueError("Decrypted AuthVault payload is malformed.")
     return {str(k): str(v) for k, v in parsed.items()}
+
+
+import re as _re
+
+RECON_PROVIDER_NAME_RE = _re.compile(r"^[a-z0-9_-]{2,40}$")
+
+
+def sanitize_recon_providers(raw: dict[str, list[str] | str]) -> dict[str, list[str]]:
+    """Validate and normalize provider keys into Subfinder YAML list format (e.g. shodan: ['KEY'])."""
+    if not isinstance(raw, dict):
+        raise ValueError("providers must be a JSON object mapping provider names to key lists.")
+    clean: dict[str, list[str]] = {}
+    for raw_name, raw_vals in raw.items():
+        name = str(raw_name).strip().lower()
+        if not RECON_PROVIDER_NAME_RE.match(name):
+            raise ValueError(f"Invalid recon provider name: '{raw_name}'")
+        vals = [raw_vals] if isinstance(raw_vals, str) else list(raw_vals or [])
+        keys: list[str] = []
+        for item in vals:
+            k = str(item).strip()
+            if not k:
+                continue
+            if any(ch in k for ch in ("\r", "\n", "\x00")):
+                raise ValueError(f"Provider key for '{name}' contains forbidden control characters.")
+            if len(k) > 512:
+                raise ValueError(f"Provider key for '{name}' exceeds maximum length (512).")
+            if k not in keys:
+                keys.append(k)
+        if keys:
+            clean[name] = keys
+    return clean
+
+
+def encrypt_recon_providers(user_id: str, providers: dict[str, list[str] | str], secret_seed: str) -> tuple[str, str, list[str]]:
+    clean = sanitize_recon_providers(providers)
+    nonce = os.urandom(12)
+    plaintext = json.dumps(clean, sort_keys=True).encode("utf-8")
+    aad = f"recon_providers:{user_id}".encode("utf-8")
+    ct = _aead_encrypt(derive_vault_key(secret_seed), nonce, plaintext, aad)
+    return (
+        base64.b64encode(nonce).decode("ascii"),
+        base64.b64encode(ct).decode("ascii"),
+        sorted(clean.keys()),
+    )
+
+
+def decrypt_recon_providers(record, secret_seed: str) -> dict[str, list[str]]:
+    nonce = base64.b64decode(record.nonce_b64)
+    ct = base64.b64decode(record.ciphertext_b64)
+    aad = f"recon_providers:{record.user_id}".encode("utf-8")
+    raw = _aead_decrypt(derive_vault_key(secret_seed), nonce, ct, aad)
+    parsed = json.loads(raw.decode("utf-8"))
+    return sanitize_recon_providers(parsed)

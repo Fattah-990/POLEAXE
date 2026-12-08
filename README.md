@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/poleaxe-social-preview.png" alt="POLEAXE v1.0.6 - Self-Hosted Offensive Security & Bug Bounty Workbench" width="100%" />
+  <img src="docs/assets/poleaxe-social-preview.png" alt="POLEAXE v1.0.7 - Self-Hosted Offensive Security & Bug Bounty Workbench" width="100%" />
 </p>
 
 <h1 align="center">POLEAXE</h1>
@@ -13,7 +13,7 @@
   <a href="https://github.com/Fattah-990/POLEAXE/actions/workflows/ci.yml"><img src="https://github.com/Fattah-990/POLEAXE/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/license-MIT-1f6feb?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/stack-7%20hardened%20containers%20%2B%20s3-b45309?style=flat-square" alt="7 Hardened Containers" />
-  <img src="https://img.shields.io/badge/scanners-10%20registered%20adapters-b91c1c?style=flat-square" alt="10 Scanners" />
+  <img src="https://img.shields.io/badge/scanners-11%20registered%20adapters-b91c1c?style=flat-square" alt="11 Scanners" />
   <img src="https://img.shields.io/badge/guardrails-fail--closed%20DNS%20%26%20RoE-047857?style=flat-square" alt="Fail-Closed Guardrails" />
 </p>
 
@@ -22,7 +22,7 @@
   <a href="#workbench-modules">Workbench Modules</a> &bull;
   <a href="#system-architecture">Architecture</a> &bull;
   <a href="#fail-closed-security--guardrails">Security Guardrails</a> &bull;
-  <a href="#10-integrated-scanners--adapters">10 Scanners</a> &bull;
+  <a href="#11-integrated-scanners--adapters">11 Scanners</a> &bull;
   <a href="#interface-showcase">UI Showcase</a> &bull;
   <a href="#cli-reference">CLI Reference</a> &bull;
   <a href="#configuration--troubleshooting">Configuration</a>
@@ -43,24 +43,33 @@ Every job runs through **zero-shell argument-array execution (`shell=False`)**, 
 
 | Core Scanners | Container Stack | Execution Safety | Live Telemetry | Accountability | Access & Secrets |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **10 Adapters** (`subfinder..sqlmap_limited`) | **7 Core + Optional MinIO (`s3`)** | **Fail-Closed DNS & RoE** | **Real-Time SSE Monitor** | **SHA-256 Hash Chain** | **TOTP MFA + AuthVault** |
+| **11 Adapters** (`subfinder, dnsx..dalfox`) | **7 Core + Optional MinIO (`s3`)** | **Fail-Closed DNS & RoE** | **Real-Time SSE Monitor** | **SHA-256 Hash Chain** | **TOTP MFA + AuthVault** |
 
 ---
 
 ## Table of Contents
 
-* [What's New in v1.0.6](#whats-new-in-v106)
+* [What's New in v1.0.7](#whats-new-in-v107)
 * [Workbench Modules](#workbench-modules)
 * [Interface Showcase](#interface-showcase)
 * [System Architecture](#system-architecture)
 * [Fail-Closed Security & Guardrails](#fail-closed-security--guardrails)
-* [10 Integrated Scanners & Adapters](#10-integrated-scanners--adapters)
+* [11 Integrated Scanners & Adapters](#11-integrated-scanners--adapters)
 * [Quick Start](#quick-start)
 * [CLI Reference](#cli-reference)
 * [Configuration & Troubleshooting](#configuration--troubleshooting)
 * [License](#license)
 
 ---
+
+## What's New in v1.0.7
+
+- **3-Axis Orthogonal Tactical Engine (`/hunt/tactical-plan`):** Separates findings into *Verified Low/Medium Wins*, *Targeted Validation Probes*, and *Verified Chain Candidates* with `eTLD+1` trust-boundary checks and OAuth anti-self-chaining.
+- **Encrypted Recon Provider Vault & `passive_intel` Egress:** Per-operator AEAD-encrypted OSINT API keys (`/settings/recon-providers`) injected via ephemeral `0600` YAML files (cleaned in `finally` and redacted from logs), paired with `passive_intel` egress mode that blocks in-scope targets and internal IPs.
+- **Hardened Recon & Scanning Pipeline (`dnsx`, `url_dedup`, `httpx`, `katana`, `nuclei`):** Dangling CNAME & private-IP DNS detection, API-version/parameter-preserving URL deduplication, body-hash clustering with high-value subdomain protection, and 2-tier Nuclei scanning with *low-medium-goldmine* presets.
+- **Redis Priority Queues & Per-Host Batch Locks:** Priority routing (`fast_recon`, `validation`, `deep_scan`), crash-safe slot leases, server-side approval gates on `/jobs/batch`, and split L4/L7 job telemetry (`/jobs/{job_id}/telemetry`).
+- **Validation Lab, Context-Aware Remediation & Re-Verify Fix:** Structured JSON/line diff replay, two-point negative control (`GET`/`HEAD`), CWE/stack-aware remediation, duplicate-guarded Promote-to-Finding (`409`), and baseline-checked Re-Verify Fix (`/findings/{finding_id}/reverify`).
+- **War Room UI & Verification:** Integrated across Hunt, Validation, Findings, Settings, and Monitor pages; verified with **138 automated tests** and **10/10 live production gates**.
 
 ## What's New in v1.0.6
 
@@ -78,7 +87,7 @@ Every job runs through **zero-shell argument-array execution (`shell=False`)**, 
 POLEAXE organizes the offensive security lifecycle into dedicated, interconnected modules inside the Web UI:
 
 1. **Dashboard & Projects / Scope:** Manage multi-engagement workspaces, target boundaries, and active scope contexts.
-2. **Reconnaissance:** Run passive OSINT and active discovery (`subfinder`, `amass`, `gau`, `httpx`, `naabu`, `katana`) with **Safety Presets** and **Preview Command & Validate Scope** before dispatch.
+2. **Reconnaissance:** Run passive OSINT and active discovery (`subfinder`, `amass`, `dnsx`, `gau`, `httpx`, `naabu`, `katana`) with **Safety Presets** and **Preview Command & Validate Scope** before dispatch.
 3. **Scanning & Enum:** Launch template-based vulnerability scanning (`nuclei`) and content/endpoint fuzzing (`ffuf`) with strict rate and timeout caps.
 4. **Hunt & Intelligence:** Review automated candidate actions from delta diffs and misconfigurations, approve individually, or run batched probes.
 5. **Findings & Validation Lab:** Triage findings and run explicitly approved targeted validation (`dalfox`, `sqlmap_limited`).
@@ -94,7 +103,7 @@ POLEAXE organizes the offensive security lifecycle into dedicated, interconnecte
 | Reconnaissance & Asset Chaining | Hunt & Intelligence |
 | :---: | :---: |
 | ![Reconnaissance](docs/screenshots/recon.png) | ![Hunt & Intelligence](docs/screenshots/hunt.png) |
-| *Subfinder, Amass, GAU, HTTPx, Naabu, and Katana with one-click Live URL / Subdomain loaders and Passive Safe presets.* | *Delta-diff candidate queue with `In scope` / `scope_verified` indicators and batched execution.* |
+| *Subfinder, Amass, DNSx, GAU, HTTPx, Naabu, and Katana with one-click Live URL / Subdomain loaders and Passive Safe presets.* | *Delta-diff candidate queue with `In scope` / `scope_verified` indicators and batched execution.* |
 
 | Real-Time SSE Execution Monitor | Settings, TOTP MFA & Audit Chain |
 | :---: | :---: |
@@ -118,7 +127,7 @@ flowchart TB
     API --> Redis[("Redis 7<br/>Celery & SSE Pub/Sub")]
     API -. "Optional profile: s3" .-> MinIO[("MinIO S3 (Optional)<br/>:9000 API / :9001 UI")]
 
-    Redis <--> Worker["Non-Root Celery Worker<br/>10 Adapters | shell=False"]
+    Redis <--> Worker["Non-Root Celery Worker<br/>11 Adapters | shell=False"]
     Worker --> ScopeEngine{"Worker Scope Engine<br/>Fail-Closed DNS & RoE"}
     ScopeEngine -- "DNS Fail / Out-of-Scope" --> Blocked["BLOCKED & Logged<br/>Zero Target Traffic"]
     ScopeEngine -- "Verified In-Scope" --> Egress["Egress Gateway<br/>Control :8081"]
@@ -149,12 +158,12 @@ POLEAXE enforces defense-in-depth at every layer so stale target lists or operat
 1. **Zero-Shell Binary Invocation (`shell=False`):** Every adapter in `packages/tool_adapters` builds explicit argument arrays and exposes schema, preset, `risk_class`, and `requires_explicit_approval` metadata through `ToolRegistry`.
 2. **Fail-Closed Worker Scope & DNS Revalidation:** When `SCOPE_RESOLVE_DNS=true` (default), the worker revalidates scope and DNS before probing. Unresolvable hosts (`[Errno -2] Name or service not known`) or private/internal targets (`ALLOW_PRIVATE_LAB=false`) are immediately **BLOCKED**.
 3. **Mandatory Egress & Resource Quotas:** Outbound worker traffic is gated through `egress-gateway` (`EGRESS_REQUIRED=true`), while container limits (`WORKER_PIDS_LIMIT`, `WORKER_MEM_LIMIT`, `WORKER_CPUS`) prevent scanner resource exhaustion.
-4. **Automated Cryptographic Secret Hygiene:** On first run, `poleaxe start` creates `.env` with `chmod 600` and generates random hex secrets for `POLEAXE_SECRET_KEY`, `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, and `EGRESS_CONTROL_SECRET`. Startup fails closed if any `REPLACE_WITH_*` placeholder remains.
+4. **Automated Cryptographic Secret Hygiene:** On first run, `poleaxe start` creates `.env` with `chmod 600` and generates random hex secrets for `POLEAXE_SECRET_KEY`, `POLEAXE_VAULT_KEY`, `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, and `EGRESS_CONTROL_SECRET`. Startup fails closed if any `REPLACE_WITH_*` placeholder remains.
 5. **Accountability & Operator Protection:** Features login rate limiting (`5` attempts / `60s`), `ALLOW_PUBLIC_REGISTRATION=false`, **RFC 6238 TOTP MFA**, encrypted **AuthVault**, optional **Webhook Alerting** (`ALERT_MIN_SEVERITY=high`), and a verifiable **SHA-256 hash-chained audit log**.
 
 ---
 
-## 10 Integrated Scanners & Adapters
+## 11 Integrated Scanners & Adapters
 
 Registered in `packages/tool_adapters/registry.py` (`ToolRegistry`) and executed inside the isolated non-root worker:
 
@@ -162,6 +171,7 @@ Registered in `packages/tool_adapters/registry.py` (`ToolRegistry`) and executed
 | :--- | :--- | :--- | :---: | :--- |
 | **`subfinder`** | `subfinder` | Reconnaissance | `MIT` | Passive subdomain enumeration; supports `Passive Safe` wildcard mode with zero active target traffic. |
 | **`amass`** | `amass` | Reconnaissance | `Apache-2.0` | In-depth passive OSINT & DNS attack-surface mapping within `PASSIVE_WILDCARD_TOOLS`. |
+| **`dnsx`** | `dnsx` | Reconnaissance | `MIT` | Public-resolver DNS probing (`1.1.1.1`/`8.8.8.8`/`9.9.9.9`), dangling CNAME takeover detection, and private-IP exposure checks. |
 | **`gau`** | `gau` | Reconnaissance | `MIT` | Passive historical URL discovery from Wayback Machine, Common Crawl, AlienVault OTX, and URLScan. |
 | **`httpx`** | `httpx` | Reconnaissance | `MIT` | Live HTTP probing (`-title`, `-tech-detect`, `-status-code`) with rate limits and fail-closed DNS checks. |
 | **`naabu`** | `naabu` | Reconnaissance | `MIT` | TCP Connect (`-sT`) port discovery hardened for non-root containers without raw sockets. |
@@ -191,7 +201,7 @@ sudo ln -sf "$(pwd)/scripts/poleaxe" /usr/local/bin/poleaxe
 poleaxe start
 ```
 
-1. **Auto-Bootstrap:** On first run, `poleaxe start` copies `.env.example` -> `.env` (`chmod 600`) and populates random cryptographic secrets for `POLEAXE_SECRET_KEY`, `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, and `EGRESS_CONTROL_SECRET`.
+1. **Auto-Bootstrap:** On first run, `poleaxe start` copies `.env.example` -> `.env` (`chmod 600`) and populates random cryptographic secrets for `POLEAXE_SECRET_KEY`, `POLEAXE_VAULT_KEY`, `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, and `EGRESS_CONTROL_SECRET`.
 2. **Health Check Wait:** Docker Compose starts all **7 core containers** using `up -d --wait` until every service reports `Healthy` and prints `[OK] UI active at http://localhost`.
 3. **Create First Operator:** Open **`http://localhost`** in your browser - POLEAXE automatically opens the **First-Run Bootstrap (Create Operator)** screen for initial account creation.
 
@@ -232,7 +242,7 @@ The `poleaxe` CLI (`/usr/local/bin/poleaxe` -> `scripts/poleaxe`) resolves its r
 | `poleaxe status` | `ps` | Displays live container health status and exposed ports (`docker compose ps`). |
 | `poleaxe logs [service]` | - | Tails the last 50 log lines live (`docker compose logs -f --tail=50`, e.g., `poleaxe logs worker` or `poleaxe logs api`). |
 | `poleaxe test` | - | Runs the full backend verification suite inside the `api` container (`pytest /app/apps/api/tests -q`). |
-| `poleaxe version` | `-v`, `--version` | Displays the POLEAXE ASCII banner and active Git release tag (e.g., `v1.0.6.1`). |
+| `poleaxe version` | `-v`, `--version` | Displays the POLEAXE ASCII banner and active Git release tag (e.g., `v1.0.7`). |
 
 ---
 
@@ -243,12 +253,12 @@ The `poleaxe` CLI (`/usr/local/bin/poleaxe` -> `scripts/poleaxe`) resolves its r
 
 | Group | Variables & Defaults | Purpose |
 | :--- | :--- | :--- |
-| **Core & Ingress** | `POLEAXE_DOMAIN=:80`, `ENVIRONMENT=production`, `POLEAXE_SECRET_KEY`, `TRUSTED_PROXY_CIDRS`, `CORS_ORIGINS` | Domain binding, production posture, cryptographic signing key, and proxy/CORS trust boundaries. |
+| **Core & Ingress** | `POLEAXE_DOMAIN=:80`, `ENVIRONMENT=production`, `POLEAXE_SECRET_KEY`, `POLEAXE_VAULT_KEY`, `TRUSTED_PROXY_CIDRS`, `CORS_ORIGINS` | Domain binding, production posture, cryptographic signing key, and proxy/CORS trust boundaries. |
 | **Auth & Rate Limit** | `COOKIE_SECURE=true`, `ALLOW_PUBLIC_REGISTRATION=false`, `AUTH_RATE_LIMIT_MAX_ATTEMPTS=5`, `AUTH_RATE_LIMIT_WINDOW_SECONDS=60`, `DEFAULT_ADMIN_EMAIL=operator@poleaxe.local`, `DEFAULT_ADMIN_PASSWORD=` | Session cookie security (set `COOKIE_SECURE=false` for local HTTP `http://localhost` if needed), login brute-force throttling, and operator bootstrap settings. |
 | **Database** | `POSTGRES_DB=poleaxe`, `POSTGRES_USER=poleaxe`, `POSTGRES_PASSWORD` | PostgreSQL 16 credentials (password auto-generated on first run). |
 | **Evidence Storage** | `STORAGE_BACKEND=local`, `S3_BUCKET=poleaxe-evidence`, `MINIO_ROOT_USER=poleaxe_s3`, `MINIO_ROOT_PASSWORD` | Switch between local disk storage and MinIO S3 (`profiles: ["s3"]`). |
 | **Scope & Egress** | `EXECUTION_MODE=celery`, `SCOPE_RESOLVE_DNS=true`, `ALLOW_PRIVATE_LAB=false`, `ALLOWED_LAB_CIDRS=`, `EGRESS_REQUIRED=true`, `EGRESS_CONTROL_SECRET`, `TARGET_CHUNK_SIZE=` | Fail-closed DNS resolution, private/lab CIDR guardrails, mandatory egress gateway authentication, and target chunking. |
-| **Worker Limits** | `WORKER_PIDS_LIMIT=1024`, `WORKER_MEM_LIMIT=2g`, `WORKER_CPUS=2.0` | Hard cgroup limits preventing scanner containers from starving the host. |
+| **Worker Limits & Scaling** | `WORKER_PIDS_LIMIT=1024`, `WORKER_MEM_LIMIT=2g`, `WORKER_CPUS=2.0`, `WORKER_CONCURRENCY=3`, `WORKER_MAX_DEEP_SLOTS=2`, `WORKER_MAX_NUCLEI_SLOTS=1`, `BATCH_MAX_VALIDATION_TARGETS=10`, `BATCH_MAX_FFUF_TARGETS=15` | Hard cgroup limits, Redis priority slot reservations, and server-side batch fan-out caps. |
 | **Webhook Alerting** | `ALERT_WEBHOOK_URL=`, `ALERT_MIN_SEVERITY=high`, `ALERT_ON_NEW_ASSETS=false` | Outbound notifications for high-severity findings or newly discovered assets. |
 
 </details>

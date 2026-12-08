@@ -1,11 +1,14 @@
 from __future__ import annotations
+
 import json
 import os
 import re
 from typing import Any, Dict, List
 from urllib.parse import urlparse
+
 from packages.scope_engine.engine import ScopeEngine
 from packages.tool_adapters.base import ExecutionResult, NormalizedAsset, ToolAdapter
+from packages.tool_adapters.url_dedup import deduplicate_urls
 
 DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 
@@ -15,10 +18,13 @@ class GauAdapter(ToolAdapter):
     name = "GAU (GetAllURLs)"
     category = "reconnaissance"
     binary_name = "gau"
-    adapter_version = "1.0.5"
+    adapter_version = "1.0.7"
     risk_class = "low"
     requires_explicit_approval = False
-    description = "Passive historical URL discovery from Wayback, Common Crawl, AlienVault OTX, and URLScan."
+    description = (
+        "Passive historical URL discovery from Wayback, Common Crawl, AlienVault OTX, "
+        "and URLScan with structural URL deduplication."
+    )
     official_source = "https://github.com/lc/gau"
     license = "MIT"
     default_preset = "passive-urls"
@@ -95,13 +101,15 @@ class GauAdapter(ToolAdapter):
         return argv
 
     @staticmethod
-    def _url_priority_score(url: str) -> int:
+    def _url_priority_score(url: str, collapsed_count: int = 1, has_id: bool = False) -> int:
         low = url.lower()
         score = 0
         if "?" in low and "=" in low.split("?", 1)[1]:
             score += 40
         if any(k in low for k in ("/api/", "/graphql", "/v1/", "/v2/", "/auth", "/admin", "/oauth")):
             score += 25
+        if has_id and collapsed_count > 1:
+            score += 15
         if low.endswith(".js") or ".js?" in low:
             score += 15
         if any(low.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".woff", ".woff2", ".ico")):
@@ -109,10 +117,10 @@ class GauAdapter(ToolAdapter):
         return score
 
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:
-        seen: set[str] = set()
-        candidates: list[str] = []
-        raw_cap = 25_000
+        raw_items: list[tuple[str, str]] = []
+        raw_cap = 50_000
         max_urls = int(os.environ.get("MAX_DISCOVERED_URLS", "10000") or "10000")
+
         for line in result.stdout.splitlines():
             s = line.strip()
             if not s:
@@ -123,24 +131,41 @@ class GauAdapter(ToolAdapter):
                     url = str(json.loads(s).get("url") or "").strip()
                 except json.JSONDecodeError:
                     continue
-            if url and "://" in url and url not in seen:
-                seen.add(url)
-                candidates.append(url)
-                if len(candidates) >= raw_cap:
+            if url and "://" in url:
+                raw_items.append((url, "GET"))
+                if len(raw_items) >= raw_cap:
                     break
 
-        if len(candidates) > max_urls:
-            candidates.sort(key=lambda u: (-self._url_priority_score(u), len(u)))
-            candidates = candidates[:max_urls]
+        deduped = deduplicate_urls(raw_items)
+
+        if len(deduped) > max_urls:
+            deduped.sort(
+                key=lambda item: (
+                    -self._url_priority_score(
+                        item["url"],
+                        item["collapsed_count"],
+                        item["has_id_segment"],
+                    ),
+                    len(item["url"]),
+                )
+            )
+            deduped = deduped[:max_urls]
 
         assets = [
             NormalizedAsset(
                 asset_type="endpoint",
-                canonical_value=u,
+                canonical_value=item["url"],
                 source_tool="gau",
                 confidence="medium",
-                metadata={"method": "GET"},
+                metadata={
+                    "method": "GET",
+                    "structural_pattern": item["structural_pattern"],
+                    "query_keys": item["query_keys"],
+                    "has_id_segment": item["has_id_segment"],
+                    "collapsed_count": item["collapsed_count"],
+                    "sample_urls": item["sample_urls"] if item["collapsed_count"] > 1 else [],
+                },
             )
-            for u in candidates
+            for item in deduped
         ]
         return {"assets": assets, "findings": []}

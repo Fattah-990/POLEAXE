@@ -1,7 +1,7 @@
 "use client";
 import React, { useEffect, useState } from "react";
 import { Shield, KeyRound, CheckCircle2, AlertTriangle, ShieldCheck } from "lucide-react";
-import { apiFetch, changePassword } from "@/lib/api";
+import { apiFetch, changePassword, deleteReconProviders, getReconProviders, upsertReconProviders, ReconProviderStatus } from "@/lib/api";
 
 export default function SettingsAuditPage() {
   const [sys, setSys] = useState<any>(null);
@@ -19,6 +19,9 @@ export default function SettingsAuditPage() {
   const [newPass, setNewPass] = useState("");
   const [passMsg, setPassMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [auditFilter, setAuditFilter] = useState("");
+  const [reconStatus, setReconStatus] = useState<ReconProviderStatus | null>(null);
+  const [reconRawJson, setReconRawJson] = useState('{\n  "shodan": [],\n  "virustotal": [],\n  "github": []\n}');
+  const [reconMsg, setReconMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   const loadAll = () => {
     Promise.all([apiFetch("/settings/system"), apiFetch("/auth/me"), apiFetch("/audit-events")]).then(([s, u, e]) => {
@@ -26,6 +29,7 @@ export default function SettingsAuditPage() {
       setMe(u);
       setEvents(e);
     });
+    getReconProviders().then(setReconStatus).catch(() => {});
   };
 
   useEffect(() => {
@@ -253,6 +257,63 @@ export default function SettingsAuditPage() {
         </form>
       </div>
 
+      {/* Recon Provider Vault (Subfinder -pc Encrypted) */}
+      <div className="px-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-semibold text-base">Recon Provider Vault (Subfinder OSINT Keys)</h2>
+            <p className="text-xs text-px-muted">
+              Encrypted per-operator via AEAD and injected into ephemeral 0600 provider-config.yaml inside worker work_dir.
+            </p>
+          </div>
+          {reconStatus?.configured && (
+            <span className="text-xs font-mono px-2.5 py-1 rounded bg-px-success/15 text-px-success border border-px-success/30">
+              Configured: {reconStatus.providers.join(", ")}
+            </span>
+          )}
+        </div>
+        {reconMsg && (
+          <div className={`text-xs p-2.5 rounded-lg border ${reconMsg.type === "ok" ? "bg-px-success/10 border-px-success/30 text-px-success" : "bg-px-danger/10 border-px-danger/30 text-px-danger"}`}>
+            {reconMsg.text}
+          </div>
+        )}
+        <textarea rows={5} className="px-input font-mono text-xs w-full" value={reconRawJson} onChange={(e) => setReconRawJson(e.target.value)} />
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="px-btn-primary text-xs"
+            onClick={async () => {
+              setReconMsg(null);
+              try {
+                const status = await upsertReconProviders(JSON.parse(reconRawJson));
+                setReconStatus(status);
+                setReconMsg({ type: "ok", text: `Saved encrypted provider keys (${status.providers.join(", ") || "none"}).` });
+              } catch (err: any) {
+                setReconMsg({ type: "err", text: err?.message || "Invalid JSON" });
+              }
+            }}
+          >
+            Save Encrypted Keys
+          </button>
+          <button
+            type="button"
+            className="px-btn-secondary text-xs"
+            onClick={async () => {
+              setReconMsg(null);
+              try {
+                await deleteReconProviders();
+                setReconStatus({ configured: false, providers: [], key_counts: {}, updated_at: null });
+                setReconMsg({ type: "ok", text: "Cleared stored Recon Provider keys." });
+              } catch (err: any) {
+                setReconMsg({ type: "err", text: err?.message || "Failed to clear keys" });
+              }
+            }}
+          >
+            Clear Keys
+          </button>
+        </div>
+      </div>
+
       {/* Tamper-Evident Audit Log */}
       <div className="px-card overflow-x-auto">
         <div className="p-4 border-b border-px-border flex flex-wrap items-center justify-between gap-3">
@@ -285,7 +346,9 @@ export default function SettingsAuditPage() {
             </button>
           </div>
         </div>
-        <table className="w-full text-xs text-left">
+        
+
+      <table className="w-full text-xs text-left">
           <thead className="text-px-muted border-b border-px-border bg-px-elevated/40">
             <tr>
               <th className="p-3">Timestamp (UTC)</th>

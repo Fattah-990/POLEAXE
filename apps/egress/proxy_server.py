@@ -5,12 +5,19 @@ import base64
 import contextlib
 import hmac
 import threading
+from typing import Callable
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
-from apps.egress.policy import EgressPolicyEngine, EgressPolicyError, EgressSessionRegistry, ProjectEgressPolicy
+from apps.egress.policy import (
+    EgressPolicyEngine,
+    EgressPolicyError,
+    EgressSessionRegistry,
+    ProjectEgressPolicy,
+    VALID_POLICY_MODES,
+)
 
 
 class RegisterSessionRequest(BaseModel):
@@ -23,10 +30,11 @@ class RegisterSessionRequest(BaseModel):
     project_lab_cidrs: list[str] = []
     exclude_cidrs: list[str] = []
     per_host_rate_limit_req_per_sec: float = 10.0
+    mode: str = "target_scope"
 
 
 class EgressForwardProxy:
-    """Proxy HTTP/HTTPS (CONNECT) untuk execution_net dengan DNS pinning & emergency socket teardown."""
+    """Proxy HTTP/HTTPS (CONNECT) untuk execution_net dengan DNS pinning, L4 telemetry & emergency teardown."""
 
     def __init__(self, policy_engine: EgressPolicyEngine) -> None:
         self.policy_engine = policy_engine
@@ -65,7 +73,11 @@ class EgressForwardProxy:
             await self._server.wait_closed()
 
     @staticmethod
-    async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _pipe(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        on_reset: Callable[[], None] | None = None,
+    ) -> None:
         try:
             while True:
                 data = await reader.read(16384)
@@ -73,6 +85,9 @@ class EgressForwardProxy:
                     break
                 writer.write(data)
                 await writer.drain()
+        except (ConnectionResetError, BrokenPipeError):
+            if on_reset is not None:
+                on_reset()
         except Exception:
             pass
         finally:
@@ -193,12 +208,25 @@ class EgressForwardProxy:
                 asyncio.open_connection(decision.pinned_ip, decision.port),
                 timeout=10.0,
             )
+            self.policy_engine.registry.record_event(job_id, "connect")
+        except asyncio.TimeoutError as exc:
+            self.policy_engine.registry.record_event(job_id, "upstream_timeout")
+            await self._send_error(client_writer, 504, "Gateway Timeout", f"Upstream connect timed out: {exc}")
+            return
+        except (ConnectionResetError, ConnectionRefusedError) as exc:
+            self.policy_engine.registry.record_event(job_id, "upstream_reset")
+            await self._send_error(client_writer, 502, "Bad Gateway", f"Upstream connect reset/refused: {exc}")
+            return
         except Exception as exc:
             await self._send_error(client_writer, 502, "Bad Gateway", f"Upstream connect failed: {exc}")
             return
 
         self._track_writer(job_id, client_writer)
         self._track_writer(job_id, remote_writer)
+
+        def _on_upstream_reset() -> None:
+            if job_id:
+                self.policy_engine.registry.record_event(job_id, "upstream_reset")
 
         try:
             if method == "CONNECT":
@@ -216,7 +244,7 @@ class EgressForwardProxy:
 
             await asyncio.gather(
                 self._pipe(client_reader, remote_writer),
-                self._pipe(remote_reader, client_writer),
+                self._pipe(remote_reader, client_writer, on_reset=_on_upstream_reset),
             )
         finally:
             self._untrack_writer(job_id, client_writer)
@@ -245,6 +273,8 @@ def create_egress_control_app(
 
     @app.post("/internal/egress/sessions", dependencies=[Depends(_require_control_secret)])
     def register_session(req: RegisterSessionRequest):
+        if req.mode not in VALID_POLICY_MODES:
+            raise HTTPException(status_code=400, detail=f"Invalid egress mode: {req.mode}")
         registry.register(
             req.job_id,
             ProjectEgressPolicy(
@@ -253,18 +283,32 @@ def create_egress_control_app(
                 include_host_patterns=tuple(req.include_host_patterns),
                 exclude_host_patterns=tuple(req.exclude_host_patterns),
                 allowed_ports=tuple(req.allowed_ports),
-                project_lab_cidrs=tuple(req.project_lab_cidrs),
+                project_lab_cidrs=() if req.mode == "passive_intel" else tuple(req.project_lab_cidrs),
                 exclude_cidrs=tuple(req.exclude_cidrs),
                 per_host_rate_limit_req_per_sec=req.per_host_rate_limit_req_per_sec,
+                mode=req.mode,
             ),
         )
-        return {"registered": True, "job_id": req.job_id}
+        return {"registered": True, "job_id": req.job_id, "mode": req.mode}
+
+    @app.get("/internal/egress/sessions/{job_id}/telemetry", dependencies=[Depends(_require_control_secret)])
+    def session_telemetry(job_id: str):
+        tel = registry.get_telemetry(job_id)
+        if tel is None:
+            raise HTTPException(status_code=404, detail="Session tidak ditemukan")
+        return {"job_id": job_id, "l4_telemetry": tel}
 
     @app.delete("/internal/egress/sessions/{job_id}", dependencies=[Depends(_require_control_secret)])
     def kill_session(job_id: str):
+        tel = registry.get_telemetry(job_id)
         closed_sockets = proxy.kill_job_connections(job_id)
-        if closed_sockets == 0 and job_id not in getattr(registry, "_sessions", {}):
+        if closed_sockets == 0 and tel is None:
             raise HTTPException(status_code=404, detail="Session tidak ditemukan")
-        return {"revoked": True, "job_id": job_id, "closed_sockets": closed_sockets}
+        return {
+            "revoked": True,
+            "job_id": job_id,
+            "closed_sockets": closed_sockets,
+            "l4_telemetry": tel or {},
+        }
 
     return app

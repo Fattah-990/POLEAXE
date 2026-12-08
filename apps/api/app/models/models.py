@@ -218,6 +218,7 @@ class Finding(Base):
     remediation = Column(Text, default="", nullable=False)
     analyst_notes = Column(Text, default="", nullable=False)
     references_json = Column(JSON, default=list, nullable=False)
+    verification_spec_json = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -321,3 +322,14 @@ class AuthProfile(Base):
     header_names_json = Column(JSON, default=list, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ReconProviderConfig(Base):
+    """Encrypted per-operator passive OSINT provider keys (Subfinder -pc) backed by AEAD."""
+    __tablename__ = "recon_provider_configs"
+    id = Column(String(36), primary_key=True, default=new_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    nonce_b64 = Column(String(64), nullable=False)
+    ciphertext_b64 = Column(Text, nullable=False)
+    provider_names_json = Column(JSON, default=list, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)

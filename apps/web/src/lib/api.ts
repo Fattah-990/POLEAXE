@@ -228,3 +228,118 @@ export async function changePassword(currentPassword: string, newPassword: strin
     body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
   });
 }
+
+
+// ==================== v1.0.7 R3-R6 UPGRADE HELPERS ====================
+export interface ReconProviderStatus {
+  configured: boolean;
+  providers: string[];
+  key_counts: Record<string, number>;
+  updated_at: string | null;
+}
+
+export interface TacticalPlanItem {
+  id: string;
+  lane: string;
+  title: string;
+  host: string;
+  target_url: string;
+  evidence_confidence: number;
+  honest_severity: string;
+  leverage: string;
+  tier?: string;
+  predicate_matched?: string;
+  trust_boundary?: string;
+  evidence_facts: string[];
+  recommended_action: {
+    kind: string;
+    label: string;
+    tool_key?: string;
+    preset?: string;
+    targets?: string[];
+    config?: Record<string, any>;
+    url?: string;
+    method?: string;
+  };
+}
+
+export interface TacticalPlanResponse {
+  project_id: string;
+  methodology: string;
+  counts: {
+    verified_low_medium_wins: number;
+    targeted_validation_probes: number;
+    verified_chain_candidates: number;
+  };
+  lanes: {
+    verified_low_medium_wins: TacticalPlanItem[];
+    targeted_validation_probes: TacticalPlanItem[];
+    verified_chain_candidates: TacticalPlanItem[];
+  };
+}
+
+export async function getReconProviders(): Promise<ReconProviderStatus> {
+  return apiFetch<ReconProviderStatus>("/settings/recon-providers");
+}
+
+export async function upsertReconProviders(providers: Record<string, string[]>): Promise<ReconProviderStatus> {
+  return apiFetch<ReconProviderStatus>("/settings/recon-providers", {
+    method: "PUT",
+    body: JSON.stringify({ providers }),
+  });
+}
+
+export async function deleteReconProviders(): Promise<{ deleted: boolean }> {
+  return apiFetch("/settings/recon-providers", { method: "DELETE" });
+}
+
+export async function createBatchJobs(
+  projectId: string,
+  payload: {
+    tool_key: string;
+    targets: string[];
+    preset?: string;
+    config?: Record<string, any>;
+    approval_id?: string;
+    auth_profile_id?: string;
+  }
+): Promise<{ batch_id: string; tool_key: string; count: number; jobs: any[] }> {
+  return apiFetch(`/projects/${projectId}/jobs/batch`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getJobTelemetry(jobId: string): Promise<{
+  job_id: string;
+  status: string;
+  tool_key: string;
+  l4_egress: Record<string, any>;
+  l7_http: Record<string, any>;
+}> {
+  return apiFetch(`/jobs/${jobId}/telemetry`);
+}
+
+export async function getTacticalPlan(projectId: string): Promise<TacticalPlanResponse> {
+  return apiFetch<TacticalPlanResponse>(`/projects/${projectId}/hunt/tactical-plan`);
+}
+
+export async function promoteValidationToFinding(
+  projectId: string,
+  payload: Record<string, any>
+): Promise<any> {
+  return apiFetch(`/projects/${projectId}/findings/promote`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function reverifyFindingFix(
+  findingId: string,
+  payload: { primary_auth_profile_id?: string; secondary_auth_profile_id?: string; save_evidence?: boolean } = {}
+): Promise<any> {
+  return apiFetch(`/findings/${findingId}/reverify`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}

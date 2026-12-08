@@ -2,7 +2,7 @@
 import React, { Suspense, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { OctagonX, RefreshCw, Terminal } from "lucide-react";
-import { apiFetch, getApiBase } from "@/lib/api";
+import { apiFetch, getApiBase, getJobTelemetry } from "@/lib/api";
 import { StatusBadge } from "@/components/ui/Badges";
 
 const TERMINAL_STATUSES = new Set(["Completed", "Failed", "Cancelled", "Timed Out", "Blocked"]);
@@ -16,6 +16,7 @@ function MonitorContent() {
   const [selectedJobId, setSelectedJobId] = useState<string>(requestedJobId);
   const [selectedJob, setSelectedJob] = useState<any>(null);
   const [events, setEvents] = useState<any[]>([]);
+  const [telemetry, setTelemetry] = useState<any>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -51,13 +52,16 @@ function MonitorContent() {
 
     const loadDetail = async () => {
       try {
-        const [jobData, evData] = await Promise.all([
+        setTelemetry(null);
+        const [jobData, evData, telData] = await Promise.all([
           apiFetch(`/jobs/${selectedJobId}`),
           apiFetch(`/jobs/${selectedJobId}/events`),
+          getJobTelemetry(selectedJobId).catch(() => null),
         ]);
         if (cancelled) return;
         setSelectedJob(jobData);
         setEvents(evData || []);
+        setTelemetry(telData);
 
         if (!TERMINAL_STATUSES.has(jobData.status) && typeof EventSource !== "undefined") {
           es = new EventSource(`${getApiBase()}/jobs/${selectedJobId}/stream`, { withCredentials: true });
@@ -71,6 +75,7 @@ function MonitorContent() {
           };
           es.addEventListener("done", () => {
             apiFetch(`/jobs/${selectedJobId}`).then((d) => !cancelled && setSelectedJob(d)).catch(() => {});
+            getJobTelemetry(selectedJobId).then((t) => !cancelled && setTelemetry(t)).catch(() => {});
             loadJobs();
             es?.close();
           });
@@ -116,7 +121,7 @@ function MonitorContent() {
         </div>
         <div className="flex items-center gap-2">
           <select
-            className="px-input w-auto pr-8 text-xs py-1.5"
+            className="px-input !w-auto pr-8 text-xs py-1.5"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             aria-label="Filter jobs by status"
@@ -191,7 +196,9 @@ function MonitorContent() {
 
               <div className="p-3 rounded-lg bg-px-bg border border-px-border">
                 <div className="text-[10px] uppercase text-px-accent font-semibold mb-1">Redacted Command Preview</div>
-                <code className="font-mono text-xs text-px-text break-all">{selectedJob.command_preview}</code>
+                <div className="max-h-28 overflow-y-auto pr-1">
+                  <code className="font-mono text-xs text-px-text break-all">{selectedJob.command_preview}</code>
+                </div>
               </div>
 
               {selectedJob.error_message && (
@@ -200,7 +207,19 @@ function MonitorContent() {
                 </div>
               )}
 
-              <div className="bg-px-bg border border-px-border rounded-lg p-4 h-[380px] overflow-y-auto font-mono text-xs space-y-1">
+                          {telemetry && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-3.5 bg-px-elevated/30 border border-px-border rounded-lg text-xs font-mono">
+                <div className="p-2.5 rounded bg-px-bg border border-px-border space-y-1">
+                  <div className="text-px-accent font-semibold">L4 Egress Gateway Telemetry</div>
+                  <pre className="text-[11px] text-px-muted overflow-x-auto whitespace-pre-wrap">{JSON.stringify(telemetry.l4_egress || {}, null, 2)}</pre>
+                </div>
+                <div className="p-2.5 rounded bg-px-bg border border-px-border space-y-1">
+                  <div className="text-px-accent font-semibold">L7 HTTP Telemetry</div>
+                  <pre className="text-[11px] text-px-muted overflow-x-auto whitespace-pre-wrap">{JSON.stringify(telemetry.l7_http || {}, null, 2)}</pre>
+                </div>
+              </div>
+            )}
+            <div className="bg-px-bg border border-px-border rounded-lg p-4 h-[380px] overflow-y-auto font-mono text-xs space-y-1">
                 {events.map((ev) => (
                   <div key={ev.seq} className="flex gap-2">
                     <span className="text-px-muted shrink-0">[{String(ev.seq).padStart(3, "0")}]</span>

@@ -1,7 +1,7 @@
 "use client";
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, Copy, FlaskConical, Layers, Play, ShieldCheck } from "lucide-react";
-import { AuthProfileItem, apiFetch, listAuthProfiles } from "@/lib/api";
+import { AuthProfileItem, apiFetch, listAuthProfiles, promoteValidationToFinding } from "@/lib/api";
 import ToolRunnerPanel from "@/components/ui/ToolRunnerPanel";
 
 const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH"]);
@@ -10,6 +10,8 @@ function verdictBadgeClass(verdict: string): string {
   switch (verdict) {
     case "broken_auth_unauthenticated":
     case "likely_idor_bola":
+    case "partial_metadata_leak":
+    case "object_existence_oracle":
       return "bg-px-danger/15 text-px-danger border-px-danger/40";
     case "potential_idor_review":
       return "bg-px-warning/15 text-px-warning border-px-warning/40";
@@ -32,6 +34,8 @@ export default function ValidationLabPage() {
   const [headersJson, setHeadersJson] = useState('{\n  "Accept": "application/json"\n}');
   const [body, setBody] = useState("");
   const [saveEvidence, setSaveEvidence] = useState(true);
+  const [runNegativeControl, setRunNegativeControl] = useState(true);
+  const [promoteMsg, setPromoteMsg] = useState("");
 
   // Single replay state
   const [authProfileId, setAuthProfileId] = useState("");
@@ -113,6 +117,7 @@ export default function ValidationLabPage() {
             headers,
             body,
             confirm_state_changing: confirmStateChanging,
+        run_negative_control: runNegativeControl,
             save_as_evidence: saveEvidence,
           }),
         });
@@ -379,6 +384,50 @@ export default function ValidationLabPage() {
             </div>
 
             <div className="space-y-3">
+              
+              {promoteMsg && <div className="text-xs font-mono text-px-accent">{promoteMsg}</div>}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  className="px-btn-secondary text-xs"
+                  onClick={async () => {
+                    setPromoteMsg("");
+                    try {
+                      const created = await promoteValidationToFinding(projectId, {
+                        title: `Validation Finding [${diffResult.overall_verdict}] ${url}`,
+                        severity: diffResult.overall_verdict === "likely_idor_bola" || diffResult.overall_verdict === "broken_auth_unauthenticated" ? "high" : "medium",
+                        confidence: "high",
+                        status: "Confirmed",
+                        affected_asset: url,
+                        endpoint: url,
+                        verdict: diffResult.overall_verdict,
+                        verification_spec: {
+                          mode: "diff_replay",
+                          method,
+                          url,
+                          include_unauthenticated: includeUnauth,
+                          confirm_state_changing: confirmStateChanging,
+                          run_negative_control: runNegativeControl,
+                        },
+                      });
+                      setPromoteMsg(`Promoted to Finding #${created.id.slice(0, 8)} (context-aware remediation attached).`);
+                    } catch (err: any) {
+                      setPromoteMsg(err?.message || "Promote failed");
+                    }
+                  }}
+                >
+                  Promote to Finding (with Remediation & Re-Verify Spec)
+                </button>
+              </div>
+              {diffResult.comparisons?.map((cmp: any, idx: number) =>
+                cmp.structured_diff ? (
+                  <div key={idx} className="p-3 rounded-lg bg-px-bg border border-px-border space-y-1">
+                    <div className="text-[11px] font-mono text-px-accent">Structured Diff ({cmp.context} — {cmp.structured_diff.mode})</div>
+                    <pre className="font-mono text-[11px] text-px-muted overflow-x-auto max-h-36 whitespace-pre-wrap">{JSON.stringify(cmp.structured_diff, null, 2)}</pre>
+                  </div>
+                ) : null
+              )}
+
               {Object.entries(diffResult.contexts || {}).map(([ctxName, ctxData]: [string, any]) => (
                 <div key={ctxName} className="p-3 rounded-lg bg-px-bg border border-px-border space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">

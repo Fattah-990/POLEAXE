@@ -1,7 +1,9 @@
 from __future__ import annotations
+
 import json
 import os
 from typing import Any, Dict, List
+
 from packages.scope_engine.engine import ScopeEngine
 from packages.tool_adapters.base import (
     ExecutionResult,
@@ -9,6 +11,9 @@ from packages.tool_adapters.base import (
     ToolAdapter,
     parse_custom_headers,
 )
+from packages.tool_adapters.url_dedup import deduplicate_urls
+
+STATIC_EXT_FILTER = "png,jpg,jpeg,gif,css,woff,woff2,ico,ttf,eot"
 
 
 class KatanaAdapter(ToolAdapter):
@@ -16,10 +21,13 @@ class KatanaAdapter(ToolAdapter):
     name = "Katana"
     category = "reconnaissance"
     binary_name = "katana"
-    adapter_version = "1.0.5"
+    adapter_version = "1.0.7"
     risk_class = "medium"
     requires_explicit_approval = False
-    description = "Next-generation crawling and spidering framework with strict depth, scope, RoE header, and rate guardrails."
+    description = (
+        "Next-generation crawling and spidering framework with robots/sitemap mining, "
+        "5 MB JS-bundle-safe response cap, static-noise filtering, and structural URL deduplication."
+    )
     official_source = "https://github.com/projectdiscovery/katana"
     license = "MIT"
     default_preset = "light-crawl"
@@ -33,15 +41,17 @@ class KatanaAdapter(ToolAdapter):
                 "rate_limit": 10,
                 "concurrency": 5,
                 "js_crawl": True,
+                "known_files": True,
                 "timeout_seconds": 180,
             },
             "standard-crawl": {
                 "label": "Standard Endpoint Discovery",
-                "impact": "Moderate crawling depth 3 with JS endpoint extraction, 20 req/sec.",
+                "impact": "Moderate crawling depth 3 with JS + robots/sitemap extraction, 20 req/sec.",
                 "depth": 3,
                 "rate_limit": 20,
                 "concurrency": 10,
                 "js_crawl": True,
+                "known_files": True,
                 "timeout_seconds": 300,
             },
         }
@@ -53,6 +63,7 @@ class KatanaAdapter(ToolAdapter):
                 {"name": "rate_limit", "label": "Rate Limit (req/sec)", "type": "number", "min": 1, "max": 50, "default": 10},
                 {"name": "concurrency", "label": "Concurrency", "type": "number", "min": 1, "max": 15, "default": 5},
                 {"name": "js_crawl", "label": "Parse JavaScript Endpoints", "type": "boolean", "default": True},
+                {"name": "known_files", "label": "Mine robots.txt & sitemap.xml (-kf)", "type": "boolean", "default": True},
                 {"name": "custom_headers", "label": "Custom RoE Headers (Optional, e.g. X-Bug-Bounty: handle;; User-Agent: ...)", "type": "text", "default": ""},
             ]
         }
@@ -70,6 +81,7 @@ class KatanaAdapter(ToolAdapter):
         rate_limit = int(config.get("rate_limit", preset["rate_limit"]))
         concurrency = int(config.get("concurrency", preset["concurrency"]))
         js_crawl = bool(config.get("js_crawl", preset["js_crawl"]))
+        known_files = bool(config.get("known_files", preset.get("known_files", True)))
         custom_headers = parse_custom_headers(config.get("custom_headers", ""))
 
         if not (1 <= depth <= 4):
@@ -84,6 +96,7 @@ class KatanaAdapter(ToolAdapter):
             "rate_limit": rate_limit,
             "concurrency": concurrency,
             "js_crawl": js_crawl,
+            "known_files": known_files,
             "custom_headers": custom_headers,
             "timeout_seconds": preset["timeout_seconds"],
         }
@@ -105,15 +118,20 @@ class KatanaAdapter(ToolAdapter):
             "-jsonl",
             "-silent",
             "-fs", "fqdn",
+            "-ef", STATIC_EXT_FILTER,
+            "-mrs", "5242880",
+            "-disable-update-check",
         ]
         if validated_config.get("js_crawl"):
             argv.append("-jc")
+        if validated_config.get("known_files", True):
+            argv.extend(["-kf", "robotstxt,sitemapxml"])
         for hdr in validated_config.get("custom_headers", []):
             argv.extend(["-H", hdr])
         return argv
 
     @staticmethod
-    def _endpoint_priority(url: str, method: str) -> int:
+    def _endpoint_priority(url: str, method: str, collapsed_count: int = 1, has_id: bool = False) -> int:
         low = url.lower()
         score = 0
         if method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
@@ -122,17 +140,19 @@ class KatanaAdapter(ToolAdapter):
             score += 40
         if any(k in low for k in ("/api/", "/graphql", "/v1/", "/v2/", "/auth", "/admin", "/oauth")):
             score += 25
-        if low.endswith(".js") or ".js?" in low:
+        if has_id and collapsed_count > 1:
             score += 15
-        if any(low.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".woff", ".woff2", ".ico")):
+        if low.endswith(".js") or ".js?" in low or low.endswith(".svg"):
+            score += 15
+        if any(low.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".gif", ".css", ".woff", ".woff2", ".ico")):
             score -= 20
         return score
 
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:
-        seen: set[str] = set()
-        items: list[tuple[str, str]] = []
-        raw_cap = 25_000
+        raw_items: list[tuple[str, str]] = []
+        raw_cap = 50_000
         max_endpoints = int(os.environ.get("MAX_DISCOVERED_URLS", "10000") or "10000")
+
         for line in result.stdout.splitlines():
             line = line.strip()
             if not line:
@@ -145,24 +165,42 @@ class KatanaAdapter(ToolAdapter):
                 endpoint = line
                 method = "GET"
 
-            if endpoint and endpoint not in seen:
-                seen.add(endpoint)
-                items.append((endpoint, method))
-                if len(items) >= raw_cap:
+            if endpoint:
+                raw_items.append((endpoint, method))
+                if len(raw_items) >= raw_cap:
                     break
 
-        if len(items) > max_endpoints:
-            items.sort(key=lambda pair: (-self._endpoint_priority(pair[0], pair[1]), len(pair[0])))
-            items = items[:max_endpoints]
+        deduped = deduplicate_urls(raw_items)
+
+        if len(deduped) > max_endpoints:
+            deduped.sort(
+                key=lambda item: (
+                    -self._endpoint_priority(
+                        item["url"],
+                        item["method"],
+                        item["collapsed_count"],
+                        item["has_id_segment"],
+                    ),
+                    len(item["url"]),
+                )
+            )
+            deduped = deduped[:max_endpoints]
 
         assets = [
             NormalizedAsset(
                 asset_type="endpoint",
-                canonical_value=endpoint,
+                canonical_value=item["url"],
                 source_tool="katana",
                 confidence="high",
-                metadata={"method": method},
+                metadata={
+                    "method": item["method"],
+                    "structural_pattern": item["structural_pattern"],
+                    "query_keys": item["query_keys"],
+                    "has_id_segment": item["has_id_segment"],
+                    "collapsed_count": item["collapsed_count"],
+                    "sample_urls": item["sample_urls"] if item["collapsed_count"] > 1 else [],
+                },
             )
-            for endpoint, method in items
+            for item in deduped
         ]
         return {"assets": assets, "findings": []}

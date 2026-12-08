@@ -5,7 +5,7 @@ import re
 import socket
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable
 from urllib.parse import urlparse
 
@@ -37,6 +37,12 @@ ALWAYS_BLOCKED_METADATA = (
     ipaddress.ip_network("fd00:ec2::254/128"),
 )
 
+VALID_POLICY_MODES = frozenset({"target_scope", "passive_intel"})
+PUBLIC_FQDN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+INTERNAL_TLD_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".arpa", ".localdomain")
+
 
 class EgressPolicyError(Exception):
     """Dilempar saat koneksi melanggar scope, IP, port, redirect, atau sesi dicabut."""
@@ -54,6 +60,7 @@ class ProjectEgressPolicy:
     exclude_cidrs: tuple[str, ...] = ()
     per_host_rate_limit_req_per_sec: float = 10.0
     max_redirects: int = 5
+    mode: str = "target_scope"  # target_scope | passive_intel
 
 
 @dataclass
@@ -66,6 +73,24 @@ class EgressDecision:
 
 
 @dataclass
+class L4Telemetry:
+    connect_count: int = 0
+    blocked_count: int = 0
+    rate_limited_count: int = 0
+    upstream_reset_count: int = 0
+    upstream_timeout_count: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "connect_count": self.connect_count,
+            "blocked_count": self.blocked_count,
+            "rate_limited_count": self.rate_limited_count,
+            "upstream_reset_count": self.upstream_reset_count,
+            "upstream_timeout_count": self.upstream_timeout_count,
+        }
+
+
+@dataclass
 class _SessionState:
     job_id: str
     policy: ProjectEgressPolicy
@@ -73,10 +98,11 @@ class _SessionState:
     revoked_at: float | None = None
     last_activity: float = field(default_factory=time.monotonic)
     host_tokens: dict[str, list[float]] = field(default_factory=dict)
+    telemetry: L4Telemetry = field(default_factory=L4Telemetry)
 
 
 class EgressSessionRegistry:
-    """Menyimpan kebijakan aktif per job_id + mendukung emergency stop teardown & TTL cleanup."""
+    """Menyimpan kebijakan aktif per job_id + mendukung emergency stop teardown, L4 telemetry & TTL cleanup."""
 
     def __init__(self, revoked_ttl_sec: float = 300.0, idle_ttl_sec: float = 7200.0) -> None:
         self._lock = threading.RLock()
@@ -100,10 +126,17 @@ class EgressSessionRegistry:
         return removed
 
     def register(self, job_id: str, policy: ProjectEgressPolicy) -> None:
+        if policy.mode not in VALID_POLICY_MODES:
+            raise EgressPolicyError(f"Mode egress tidak dikenal: {policy.mode}")
+        effective_policy = (
+            replace(policy, project_lab_cidrs=())
+            if policy.mode == "passive_intel"
+            else policy
+        )
         with self._lock:
             if len(self._sessions) >= 64:
                 self.cleanup_expired()
-            self._sessions[job_id] = _SessionState(job_id=job_id, policy=policy)
+            self._sessions[job_id] = _SessionState(job_id=job_id, policy=effective_policy)
 
     def revoke_session(self, job_id: str) -> bool:
         with self._lock:
@@ -114,6 +147,30 @@ class EgressSessionRegistry:
             session.revoked_at = time.monotonic()
             session.host_tokens.clear()
             return True
+
+    def record_event(self, job_id: str, event: str) -> None:
+        with self._lock:
+            session = self._sessions.get(job_id)
+            if not session:
+                return
+            tel = session.telemetry
+            if event == "connect":
+                tel.connect_count += 1
+            elif event == "blocked":
+                tel.blocked_count += 1
+            elif event == "rate_limited":
+                tel.rate_limited_count += 1
+            elif event == "upstream_reset":
+                tel.upstream_reset_count += 1
+            elif event == "upstream_timeout":
+                tel.upstream_timeout_count += 1
+
+    def get_telemetry(self, job_id: str) -> dict[str, int] | None:
+        with self._lock:
+            session = self._sessions.get(job_id)
+            if not session:
+                return None
+            return session.telemetry.to_dict()
 
     def get_active(self, job_id: str) -> _SessionState:
         with self._lock:
@@ -134,6 +191,7 @@ class EgressSessionRegistry:
             session.last_activity = now
             window = [t for t in session.host_tokens.get(host, []) if now - t < 1.0]
             if len(window) >= limit:
+                session.telemetry.rate_limited_count += 1
                 raise EgressPolicyError(f"Per-host rate budget terlampaui untuk {host}")
             window.append(now)
             session.host_tokens[host] = window
@@ -194,14 +252,16 @@ class EgressPolicyEngine:
             if ip_obj.version == exc_net.version and ip_obj in exc_net:
                 raise EgressPolicyError(f"IP tujuan masuk daftar hard-exclude CIDR ({exc_net}): {ip_obj}")
 
-        project_lab_nets = []
-        for c in policy.project_lab_cidrs:
-            try:
-                project_lab_nets.append(ipaddress.ip_network(c, strict=False))
-            except ValueError as exc:
-                raise EgressPolicyError(f"Lab CIDR tidak valid (fail-closed): {c}") from exc
-        if any(ip_obj.version == lab_net.version and ip_obj in lab_net for lab_net in project_lab_nets):
-            return
+        # In passive_intel mode, private/lab CIDRs are NEVER permitted
+        if policy.mode != "passive_intel":
+            project_lab_nets = []
+            for c in policy.project_lab_cidrs:
+                try:
+                    project_lab_nets.append(ipaddress.ip_network(c, strict=False))
+                except ValueError as exc:
+                    raise EgressPolicyError(f"Lab CIDR tidak valid (fail-closed): {c}") from exc
+            if any(ip_obj.version == lab_net.version and ip_obj in lab_net for lab_net in project_lab_nets):
+                return
 
         blocked = IPV4_BLOCKED_NETWORKS if isinstance(ip_obj, ipaddress.IPv4Address) else IPV6_BLOCKED_NETWORKS
         for net in blocked:
@@ -209,6 +269,14 @@ class EgressPolicyEngine:
                 raise EgressPolicyError(f"Tujuan IP internal/terlarang diblokir: {ip_obj}")
 
     def validate_url(self, job_id: str, url: str) -> EgressDecision:
+        try:
+            return self._validate_url_inner(job_id, url)
+        except EgressPolicyError as exc:
+            if "rate budget" not in str(exc).lower():
+                self.registry.record_event(job_id, "blocked")
+            raise
+
+    def _validate_url_inner(self, job_id: str, url: str) -> EgressDecision:
         if any(ch in url for ch in ("\r", "\n", "\x00")):
             raise EgressPolicyError("URL mengandung karakter kontrol terlarang")
         session = self.registry.get_active(job_id)
@@ -230,8 +298,25 @@ class EgressPolicyEngine:
         if any(re.fullmatch(pat, host, flags=re.IGNORECASE) for pat in policy.exclude_host_patterns):
             raise EgressPolicyError(f"Host {host} masuk daftar hard-exclude")
 
-        if not any(re.fullmatch(pat, host, flags=re.IGNORECASE) for pat in policy.include_host_patterns):
-            raise EgressPolicyError(f"Host {host} berada di luar scope snapshot {policy.scope_snapshot_id}")
+        if policy.mode == "passive_intel":
+            if port not in (80, 443):
+                raise EgressPolicyError(f"Port {port} diblokir pada mode passive_intel (hanya 80/443)")
+            try:
+                ipaddress.ip_address(host)
+                raise EgressPolicyError(f"Mode passive_intel menolak IP literal: {host}")
+            except ValueError:
+                pass
+            if not PUBLIC_FQDN_RE.match(host) or any(host.endswith(sfx) for sfx in INTERNAL_TLD_SUFFIXES):
+                raise EgressPolicyError(f"Mode passive_intel menolak host non-publik: {host}")
+            # If caller explicitly restricts include_host_patterns in passive_intel, honor it;
+            # otherwise allow all public OSINT APIs while still enforcing exclude_host_patterns & IP/SSRF block.
+            if policy.include_host_patterns and not any(
+                re.fullmatch(pat, host, flags=re.IGNORECASE) for pat in policy.include_host_patterns
+            ):
+                raise EgressPolicyError(f"Host {host} di luar allowlist passive_intel")
+        else:
+            if not any(re.fullmatch(pat, host, flags=re.IGNORECASE) for pat in policy.include_host_patterns):
+                raise EgressPolicyError(f"Host {host} berada di luar scope snapshot {policy.scope_snapshot_id}")
 
         try:
             ipaddress.ip_address(host)

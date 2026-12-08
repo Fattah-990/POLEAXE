@@ -3,6 +3,7 @@ from typing import Dict, List
 from .base import ToolAdapter
 from .reconnaissance.subfinder import SubfinderAdapter
 from .reconnaissance.amass import AmassAdapter
+from .reconnaissance.dnsx import DnsxAdapter
 from .reconnaissance.httpx_probe import HttpxAdapter
 from .reconnaissance.naabu import NaabuAdapter
 from .reconnaissance.gau import GauAdapter
@@ -19,6 +20,7 @@ class ToolRegistry:
         for adapter in [
             SubfinderAdapter(),
             AmassAdapter(),
+            DnsxAdapter(),
             HttpxAdapter(),
             NaabuAdapter(),
             GauAdapter(),

@@ -15,10 +15,13 @@ class SubfinderAdapter(ToolAdapter):
     name = "Subfinder"
     category = "reconnaissance"
     binary_name = "subfinder"
-    adapter_version = "1.0.0"
+    adapter_version = "1.0.7"
     risk_class = "low"
     requires_explicit_approval = False
-    description = "Fast passive subdomain discovery using curated public sources without active target probing."
+    description = (
+        "Fast passive subdomain discovery (v2.17.0) with optional Encrypted Recon Provider Vault "
+        "integration (-pc) and zero active traffic to target."
+    )
     official_source = "https://github.com/projectdiscovery/subfinder"
     license = "MIT"
     default_preset = "passive-safe"
@@ -59,6 +62,13 @@ class SubfinderAdapter(ToolAdapter):
         scope_engine: ScopeEngine,
         explicit_approval: bool = False,
     ) -> Dict[str, Any]:
+        # Fail-closed: never allow operator/API caller to pass arbitrary filesystem path for provider-config
+        for forbidden in ("provider_config", "provider_config_path", "pc", "_provider_config_path"):
+            if forbidden in config and config.get(forbidden):
+                raise ValueError(
+                    "Direct provider config paths are forbidden. Store OSINT keys in Settings -> Recon Provider Vault."
+                )
+
         self._validate_passive_domain_targets(targets, scope_engine)
         preset_name = config.get("preset", self.default_preset)
         preset = self.get_presets().get(preset_name, self.get_presets()[self.default_preset])
@@ -101,11 +111,21 @@ class SubfinderAdapter(ToolAdapter):
             "-dL", targets_file,
             "-oJ",
             "-silent",
+            "-nc",
+            "-disable-update-check",
             "-t", str(validated_config["threads"]),
             "-max-time", str(validated_config["max_time_minutes"]),
         ]
         if validated_config.get("recursive"):
             argv.append("-recursive")
+
+        # Worker-injected ephemeral provider-config.yaml (0600 inside work_dir, deleted in finally)
+        pc_path = str(validated_config.get("_provider_config_path") or "").strip()
+        if pc_path:
+            abs_work = os.path.realpath(work_dir)
+            abs_pc = os.path.realpath(pc_path)
+            if abs_pc.startswith(abs_work + os.sep) and os.path.isfile(abs_pc):
+                argv.extend(["-pc", abs_pc])
         return argv
 
     def parse_and_normalize(self, result: ExecutionResult, work_dir: str) -> Dict[str, Any]:
